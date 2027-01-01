@@ -5,4 +5,5 @@ Package {
     deps: [
         Dep { name: "web", caps: [] }
     ]
+    ffi: Ffi { symbols: ["bw_worker_call"] }
 }
