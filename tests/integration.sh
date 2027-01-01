@@ -279,5 +279,60 @@ expect_has "default mode reports run block as skipped" "$T/out15" "run block not
 "$P" check "$X" --offline --allow-run > "$T/out16" 2>&1; expect_code "--allow-run executes and compares stdout" 1 $?
 expect_has "--allow-run compares actual stdout" "$T/out16" "stdout mismatch: expected 'something else', got 'ran'"
 
+# ---------------------------------------------------------------- workspace includes, context fragments, --allow-run
+W="$T/ws"
+mkdir -p "$W/examples/a" "$W/examples/b" "$W/fixtures"
+cat > "$W/workspace.blood" <<'EOF'
+Workspace {
+    toolchain: "0.0.29"
+    members: ["examples/a", "examples/b"]
+}
+EOF
+cat > "$W/examples/a/package.blood" <<'EOF'
+Package {
+    name: "a"
+    src: "."
+    caps: []
+}
+EOF
+printf 'namespace a\n\npub fn two() -> i32 {\n    2i32\n}\n' > "$W/examples/a/lib.blood"
+cat > "$W/examples/b/package.blood" <<'EOF'
+Package {
+    name: "b"
+    src: "."
+    caps: []
+    deps: [
+        Dep { name: "a", caps: [] }
+    ]
+}
+EOF
+printf 'namespace b\n\npub fn four() -> i32 {\n    a.two() + a.two()\n}\n' > "$W/examples/b/good.blood"
+printf 'namespace b\n\npub fn bad() -> i32 {\n    a.two() + "x"\n}\n' > "$W/examples/b/bad.blood"
+cat > "$W/proofpage.json" <<'EOF'
+{ "docs": ["README.md"], "compilers": ["0.0.29"], "fixtures": { "wrap": "examples/a/wrap.blood.tmpl" } }
+EOF
+printf 'namespace fx\n\ntest "fragment" {\n    let n = a.two()\n{{snippet}}\n}\n' > "$W/examples/a/wrap.blood.tmpl"
+{
+  printf '# Workspace\n\n'
+  printf '%sblood include=examples/b/good.blood\n' "$B"; cat "$W/examples/b/good.blood"; printf '%s\n\n' "$B"
+  printf '%sblood include=examples/b/bad.blood\n' "$B"; cat "$W/examples/b/bad.blood"; printf '%s\n\n' "$B"
+  printf '%sblood fragment fixture=wrap\n    assert n == 2i32\n%s\n\n' "$B" "$B"
+  printf '%sblood fragment fixture=wrap\n    let s: str = n\n%s\n\n' "$B" "$B"
+  printf '%sblood run\nnamespace hi\n\npub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {\n    std.sys.Stdio.write_out("ran\\n")?\n}\n%s\n\n%stext\nran\n%s\n' "$B" "$B" "$B" "$B"
+} > "$W/README.md"
+"$P" check "$W" --offline > "$T/out17" 2>&1; expect_code "workspace: cross-package include and context fragment run" 1 $?
+expect_has "workspace: cross-package include passes" "$T/out17" "PASS README.md:4 [0.0.29] include"
+expect_has "workspace: failing include is reported" "$T/out17" "FAIL README.md:12 [0.0.29] include"
+expect_has "workspace: include diagnostic maps to the Markdown line" "$T/out17" "at line 15:5"
+expect_has "workspace: fragment in fixture context passes" "$T/out17" "PASS README.md:20 [0.0.29] fragment"
+expect_has "workspace: failing fragment in fixture context fails" "$T/out17" "FAIL README.md:24 [0.0.29] fragment"
+expect_has "default mode: run block skipped" "$T/out17" "SKIP README.md:28 [0.0.29] run"
+if [ -z "$(find "$W" -name 'proofpage_fragment_*')" ]; then ok "fragment temp file not left in the checked repo"; else bad "fragment temp file left in the checked repo"; fi
+"$P" check "$W" --offline --allow-run > "$T/out18" 2>&1; expect_code "--allow-run: workspace run" 1 $?
+expect_has "--allow-run: cross-package include still passes" "$T/out18" "PASS README.md:4 [0.0.29] include"
+expect_has "--allow-run: context fragment still passes" "$T/out18" "PASS README.md:20 [0.0.29] fragment"
+expect_has "--allow-run: run block executes and matches stdout" "$T/out18" "PASS README.md:28 [0.0.29] run"
+expect_not "--allow-run: no compiler start failure" "$T/out18" "cannot start compiler"
+
 echo "integration: $pass passed, $fail failed"
 [ "$fail" = 0 ]
