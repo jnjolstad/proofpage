@@ -452,6 +452,7 @@ pub fn check_block(bb: BloodBlock, file: str, c: Compiler, cfg: Config, opts: Ch
     // include=PATH: check the repository file inside its own package or workspace.
     let in_context = false
     let ctx_rel = ""
+    let ctx_dir = ""
     let checked = RunResult { ok: false, infra: false, output: "", stdout: "" }
     let gen_name = ""
     let gen_path = ""
@@ -467,6 +468,7 @@ pub fn check_block(bb: BloodBlock, file: str, c: Compiler, cfg: Config, opts: Ch
                 } else {
                     in_context = true
                     ctx_rel = gen_name.clone()
+                    ctx_dir = ctx.dir.clone()
                     checked = run_compiler_cached(c, ctx.dir, ["check", gen_name, "--no-color"], cfg.timeout_ms, home, opts.user_cache)
                 }
             }
@@ -476,6 +478,7 @@ pub fn check_block(bb: BloodBlock, file: str, c: Compiler, cfg: Config, opts: Ch
         if include_context(opts.root, inc) is .Some(ctx) {
             in_context = true
             ctx_rel = ctx.rel.clone()
+            ctx_dir = ctx.dir.clone()
             checked = run_compiler_cached(c, ctx.dir, ["check", ctx.rel, "--no-color"], cfg.timeout_ms, home, opts.user_cache)
         }
     }
@@ -500,7 +503,11 @@ pub fn check_block(bb: BloodBlock, file: str, c: Compiler, cfg: Config, opts: Ch
     } else if bb.mode is .Run {
         result = run_and_compare(bb, file, c, cfg, opts, dir, home, prep, mode.clone())
     } else if opts.allow_run && has_tests(prep.source) {
-        let t = run_compiler(c, dir, ["test", "--no-color"], cfg.timeout_ms, home)
+        let t = if in_context {
+            run_compiler_cached(c, ctx_dir, ["test", ctx_rel, "--no-color"], cfg.timeout_ms, home, opts.user_cache)
+        } else {
+            run_compiler(c, dir, ["test", "--no-color"], cfg.timeout_ms, home)
+        }
         if !t.ok {
             let prefix = if t.infra { "infrastructure error: " } else { "tests failed: " }
             result = outcome(file, line, c, mode, .Fail, clean_diag("${prefix}${t.output}", line, prep.offset, opts.root, opts.work_dir))
