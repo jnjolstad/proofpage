@@ -384,7 +384,7 @@ pub fn include_context(root: str, rel: str) -> Option<IncludeContext> needs { st
 }
 
 /// Rewrites "PATH:L:C" references to the included file into Markdown line numbers.
-pub fn map_include_lines(diag: str, rel: str, content_line: u64) -> str {
+pub fn map_include_lines(diag: str, rel: str, content_line: u64, offset: u64) -> str {
     let needle = "${rel}:"
     let out = std.bytes.Bytes.new()
     let i: u64 = 0
@@ -397,7 +397,8 @@ pub fn map_include_lines(diag: str, rel: str, content_line: u64) -> str {
             }
             if k > j {
                 let n = parse_u64(diag[j..k])
-                out.push_str("line ${content_line + n - 1}")
+                let md = if n > offset { content_line + n - 1 - offset } else { content_line }
+                out.push_str("line ${md}")
                 i = k
                 continue
             }
@@ -475,6 +476,8 @@ pub fn check_block(bb: BloodBlock, file: str, c: Compiler, cfg: Config, opts: Ch
     let in_context = false
     let ctx_rel = ""
     let ctx_dir = ""
+    let map_rel = ""
+    let map_offset: u64 = 0
     let checked = RunResult { ok: false, infra: false, output: "", stdout: "" }
     let gen_name = ""
     let gen_path = ""
@@ -494,6 +497,8 @@ pub fn check_block(bb: BloodBlock, file: str, c: Compiler, cfg: Config, opts: Ch
                     in_context = true
                     ctx_rel = gen_name.clone()
                     ctx_dir = ctx.dir.clone()
+                    map_rel = gen_name.clone()
+                    map_offset = prep.offset
                     checked = run_compiler_cached(c, ctx.dir, ["check", gen_name, "--no-color"], cfg.timeout_ms, home, opts.user_cache)
                 }
             }
@@ -504,6 +509,7 @@ pub fn check_block(bb: BloodBlock, file: str, c: Compiler, cfg: Config, opts: Ch
             in_context = true
             ctx_rel = ctx.rel.clone()
             ctx_dir = ctx.dir.clone()
+            map_rel = ctx.rel.clone()
             checked = run_compiler_cached(c, ctx.dir, ["check", ctx.rel, "--no-color"], cfg.timeout_ms, home, opts.user_cache)
         }
     }
@@ -512,6 +518,9 @@ pub fn check_block(bb: BloodBlock, file: str, c: Compiler, cfg: Config, opts: Ch
             return outcome(file, line, c, mode, .Fail, e)
         }
         checked = run_compiler(c, dir, ["check", "--no-color"], cfg.timeout_ms, home)
+    }
+    if !map_rel.is_empty() {
+        checked.output = map_include_lines(checked.output, map_rel, line, map_offset)
     }
     let result = outcome(file, line, c, mode, .Pass, "")
     if bb.mode is .Fail { text } {
