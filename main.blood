@@ -34,8 +34,8 @@ priv fn repo_name(root: str, override_name: str) -> str needs { std.sys.Process 
 priv fn append_file(path: str, text: str) -> Result<(), Fail> needs { std.sys.Fs } {
     let old = if std.sys.Fs.exists(path) ?? false {
         std.sys.Fs.read_text(path) catch {
-            std.sys.IoError { .. } => "",
-            std.Malformed { .. } => "",
+            std.sys.IoError { .. } => return .Err(fail_usage("cannot read ${path}")),
+            std.Malformed { .. } => return .Err(fail_usage("${path} is not UTF-8")),
         }
     } else {
         ""

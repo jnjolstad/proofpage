@@ -64,18 +64,18 @@ pub fn replace_all(s: str, from: str, to: str) -> str {
     if from.is_empty() {
         return s.clone()
     }
-    let out = ""
+    let out = std.bytes.Bytes.new()
     let i: u64 = 0
     while i < s.len() {
         if i + from.len() <= s.len() && s[i..i + from.len()] == from {
-            out.push(to)
+            out.push_str(to)
             i += from.len()
         } else {
             out.push_byte(s.byte(i))
             i += 1
         }
     }
-    out
+    bytes_text(out)
 }
 
 /// Removes absolute paths from diagnostics.
@@ -144,7 +144,7 @@ pub fn apply_fixture(template: str, snippet: str) -> Result<(str, u64), str> {
     }
     let at = match try t.find("{{snippet}}") {
         .Ok(x) => x,
-        .Err(_) => return .Err("fixture placeholder not found".clone()),
+        .Err(_) => return .Err("fixture placeholder not found"),
     }
     let before = t[0..at].clone()
     let after = t[at + 11..t.len()].clone()
@@ -238,16 +238,16 @@ priv fn namespace_of(src: str) -> str {
 
 priv fn write_package(dir: str, version: str, source: str) -> Result<(), str> needs { std.sys.Fs } {
     std.sys.Fs.make_dir_all(dir) catch {
-        std.sys.IoError { .. } => return .Err("cannot create temporary package".clone()),
+        std.sys.IoError { .. } => return .Err("cannot create temporary package"),
     }
     let ns = namespace_of(source)
-    let ns = if ns.is_empty() { "proofpage_example".clone() } else { ns }
+    let ns = if ns.is_empty() { "proofpage_example" } else { ns }
     let manifest = "Package {\n    name: \"proofpage_example\"\n    version: \"0.1.0\"\n    entry: \"${ns}.main\"\n    toolchain: \"${version}\"\n    caps: [.Fs, .Env, .Process, .Stdio]\n}\n"
     std.sys.write_text(path_join(dir, "package.blood"), manifest) catch {
-        std.sys.IoError { .. } => return .Err("cannot write temporary manifest".clone()),
+        std.sys.IoError { .. } => return .Err("cannot write temporary manifest"),
     }
     std.sys.write_text(path_join(dir, "main.blood"), source) catch {
-        std.sys.IoError { .. } => return .Err("cannot write temporary source".clone()),
+        std.sys.IoError { .. } => return .Err("cannot write temporary source"),
     }
     .Ok(())
 }
@@ -287,7 +287,7 @@ priv fn parse_u64(s: str) -> u64 {
 /// Maps "main.blood:L" references in diagnostics back to Markdown lines.
 pub fn map_lines(diag: str, content_line: u64, offset: u64) -> str {
     let needle = "main.blood:"
-    let out = ""
+    let out = std.bytes.Bytes.new()
     let i: u64 = 0
     while i < diag.len() {
         if i + needle.len() <= diag.len() && diag[i..i + needle.len()] == needle {
@@ -299,7 +299,7 @@ pub fn map_lines(diag: str, content_line: u64, offset: u64) -> str {
             if k > j {
                 let n = parse_u64(diag[j..k])
                 let md = if n > offset { content_line + n - 1 - offset } else { content_line }
-                out.push("line ${md}")
+                out.push_str("line ${md}")
                 i = k
                 continue
             }
@@ -307,7 +307,7 @@ pub fn map_lines(diag: str, content_line: u64, offset: u64) -> str {
         out.push_byte(diag.byte(i))
         i += 1
     }
-    out
+    bytes_text(out)
 }
 
 priv fn clean_diag(text: str, content_line: u64, offset: u64, root: str, work: str) -> str {

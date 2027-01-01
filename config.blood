@@ -41,7 +41,7 @@ pub fn default_config() -> Config {
 
 /// Normalizes Windows separators to "/" for repository-relative paths.
 pub fn norm_path(p: str) -> str {
-    let out = ""
+    let out = std.bytes.Bytes.new()
     for i in 0..p.len() {
         let b = p.byte(i)
         if b == '\\' {
@@ -50,7 +50,7 @@ pub fn norm_path(p: str) -> str {
             out.push_byte(b)
         }
     }
-    out
+    bytes_text(out)
 }
 
 /// True for absolute paths (POSIX, UNC or a Windows drive).
@@ -286,7 +286,7 @@ priv fn object_keys(text: str, member: str) -> Vec<str> {
         let b = text.byte(i)
         if b == '"' {
             let j = i + 1
-            let s = ""
+            let s = std.bytes.Bytes.new()
             while j < text.len() && text.byte(j) != '"' {
                 if text.byte(j) == '\\' && j + 1 < text.len() {
                     j += 1
@@ -295,7 +295,7 @@ priv fn object_keys(text: str, member: str) -> Vec<str> {
                 j += 1
             }
             if depth == 1 && expect_key {
-                keys.push(s)
+                keys.push(bytes_text(s))
                 expect_key = false
             }
             i = j + 1

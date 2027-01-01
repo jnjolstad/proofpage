@@ -194,10 +194,15 @@ priv fn strip_indent(line: str, indent: u64) -> str {
     line[i..line.len()].clone()
 }
 
+/// Decodes collected UTF-8 bytes; input strings are valid UTF-8, so this cannot fail.
+pub fn bytes_text(b: std.bytes.Bytes) -> str {
+    b.to_str() ?? ""
+}
+
 /// The info string's words, split on spaces and tabs.
 pub fn info_words(info: str) -> Vec<str> {
     let out: Vec<str> = []
-    let cur = ""
+    let cur = std.bytes.Bytes.new()
     let inq: u8 = 0
     for i in 0..info.len() {
         let b = info.byte(i)
@@ -210,16 +215,16 @@ pub fn info_words(info: str) -> Vec<str> {
         } else if b == '"' {
             inq = b
         } else if is_space(b) {
-            if !cur.is_empty() {
-                out.push(cur.clone())
-                cur = ""
+            if cur.len() > 0 {
+                out.push(bytes_text(cur))
+                cur = std.bytes.Bytes.new()
             }
         } else {
             cur.push_byte(b)
         }
     }
-    if !cur.is_empty() {
-        out.push(cur.clone())
+    if cur.len() > 0 {
+        out.push(bytes_text(cur))
     }
     out
 }
@@ -234,7 +239,7 @@ pub fn is_blood_info(info: str) -> bool {
 pub fn parse_mode(info: str) -> Result<Mode, str> {
     let w = info_words(info)
     if w.is_empty() || w[0] != "blood" {
-        return .Err("not a blood block".clone())
+        return .Err("not a blood block")
     }
     if w.len() == 1 {
         return .Ok(.Complete)
@@ -246,37 +251,37 @@ pub fn parse_mode(info: str) -> Result<Mode, str> {
         let word = w[i].clone()
         if word == "fragment" {
             if mode is .Some(_) {
-                return .Err("more than one block mode".clone())
+                return .Err("more than one block mode")
             }
             mode = .Some(.Fragment { fixture: "" })
         } else if word == "run" {
             if mode is .Some(_) {
-                return .Err("more than one block mode".clone())
+                return .Err("more than one block mode")
             }
             mode = .Some(.Run)
         } else if word == "skip" {
             if mode is .Some(_) {
-                return .Err("more than one block mode".clone())
+                return .Err("more than one block mode")
             }
             mode = .Some(.Skip)
         } else if word.starts_with("fixture=") {
             fixture = .Some(word[8..word.len()].clone())
         } else if word.starts_with("fail=") {
             if mode is .Some(_) {
-                return .Err("more than one block mode".clone())
+                return .Err("more than one block mode")
             }
             let t = word[5..word.len()].clone()
             if t.is_empty() {
-                return .Err("fail= needs text".clone())
+                return .Err("fail= needs text")
             }
             mode = .Some(.Fail { text: t })
         } else if word.starts_with("include=") {
             if mode is .Some(_) {
-                return .Err("more than one block mode".clone())
+                return .Err("more than one block mode")
             }
             let p = word[8..word.len()].clone()
             if p.is_empty() {
-                return .Err("include= needs a path".clone())
+                return .Err("include= needs a path")
             }
             mode = .Some(.Include { path: p })
         } else {
@@ -287,14 +292,14 @@ pub fn parse_mode(info: str) -> Result<Mode, str> {
     if fixture is .Some(f) {
         if mode is .Some(.Fragment { .. }) {
             if f.is_empty() {
-                return .Err("fixture= needs a name".clone())
+                return .Err("fixture= needs a name")
             }
             return .Ok(.Fragment { fixture: f })
         }
-        return .Err("fixture= is only valid with fragment".clone())
+        return .Err("fixture= is only valid with fragment")
     }
     if mode is .Some(.Fragment { .. }) {
-        return .Err("fragment needs fixture=NAME".clone())
+        return .Err("fragment needs fixture=NAME")
     }
     if mode is .Some(m) {
         return .Ok(m)
@@ -328,11 +333,11 @@ pub fn blood_blocks(scan: FenceScan) -> Vec<BloodBlock> {
             if i + 1 < scan.blocks.len() && is_text_info(scan.blocks[i + 1].info) {
                 expected = .Some(scan.blocks[i + 1].content.clone())
             } else if mode_error is .None {
-                mode_error = .Some("run block must be followed by a text block with the expected stdout".clone())
+                mode_error = .Some("run block must be followed by a text block with the expected stdout")
             }
         }
         if b.unclosed && mode_error is .None {
-            mode_error = .Some("unclosed fence".clone())
+            mode_error = .Some("unclosed fence")
         }
         out.push(BloodBlock { block: b, mode, expected_stdout: expected, mode_error })
     }

@@ -62,7 +62,7 @@ priv fn walk(root: str, rel: str, mut out: Vec<str>, depth: u64) needs { std.sys
 pub fn safe_repo_path(root: str, rel: str) -> Result<str, str> needs { std.sys.Fs } {
     let p = norm_path(rel)
     if p.is_empty() {
-        return .Err("empty path".clone())
+        return .Err("empty path")
     }
     if is_absolute_path(p) {
         return .Err("'${rel}' is absolute; paths must be relative to the repository".clone())
@@ -71,7 +71,7 @@ pub fn safe_repo_path(root: str, rel: str) -> Result<str, str> needs { std.sys.F
         return .Err("'${rel}' escapes the repository".clone())
     }
     let root_real = std.sys.Fs.resolve(root) catch {
-        std.sys.IoError { .. } => return .Err("cannot resolve repository root".clone()),
+        std.sys.IoError { .. } => return .Err("cannot resolve repository root"),
     }
     let full = path_join(root, p)
     let real = std.sys.Fs.resolve(full) catch {
