@@ -1,0 +1,77 @@
+namespace proofpage
+
+test "glob matching" {
+    assert glob_match("README.md", "README.md")
+    assert !glob_match("README.md", "docs/README.md")
+    assert glob_match("docs/**/*.md", "docs/a.md")
+    assert glob_match("docs/**/*.md", "docs/x/y/a.md")
+    assert !glob_match("docs/*.md", "docs/x/a.md")
+    assert glob_match("*.md", "README.md")
+    assert glob_match("docs\\**\\*.md", "docs/a.md")
+}
+
+test "path safety helpers accept Windows paths" {
+    assert norm_path("docs\\guide\\a.blood") == "docs/guide/a.blood"
+    assert is_absolute_path("/etc/passwd")
+    assert is_absolute_path("C:\\x")
+    assert !is_absolute_path("docs/a.blood")
+    assert has_dotdot("../x")
+    assert has_dotdot("a/..\\b")
+    assert !has_dotdot("a..b/c")
+}
+
+test "versions must be explicit" {
+    assert valid_version("0.0.29")
+    assert !valid_version("v0.0.29")
+    assert !valid_version("dev")
+    assert !valid_version("latest")
+}
+
+test "config defaults and parsing" {
+    let d = default_config()
+    assert d.compilers.len() == 1
+    let c = parse_config("{\"docs\": [\"*.md\"], \"compilers\": [\"0.0.28\", \"0.0.29\"], \"fixtures\": {\"body\": \"fixtures/body.blood\", \"other\": \"f/o.blood\"}, \"timeout_ms\": 5000}")?
+    assert c.docs.len() == 1
+    assert c.compilers.len() == 2
+    assert c.required.len() == 2
+    assert c.timeout_ms == 5000
+    assert fixture_path(c, "body") is .Some(_)
+    assert fixture_path(c, "other") is .Some(_)
+    assert fixture_path(c, "missing") is .None
+    assert parse_config("{\"compilers\": [\"dev\"]}") is .Err(_)
+    assert parse_config("{\"compilers\": [\"0.0.29\"], \"required\": [\"0.0.28\"]}") is .Err(_)
+    assert parse_config("not json") is .Err(_)
+}
+
+test "namespace detection and fixture wrapping" {
+    assert has_namespace("namespace a\n")
+    assert !has_namespace("// namespace a\nfn x() {}")
+    if apply_fixture("namespace f\nfn g() {\n{{snippet}}\n}\n", "    1") is .Ok((src, off)) {
+        assert off == 2
+        assert src.contains("    1")
+    } else {
+        assert false
+    }
+    assert apply_fixture("no placeholder", "x") is .Err(_)
+    assert apply_fixture("{{snippet}} {{snippet}}", "x") is .Err(_)
+}
+
+test "diagnostic lines map back to Markdown lines" {
+    // Block content starts on Markdown line 10; one namespace line was prepended.
+    let d = map_lines("[check] rejected x at main.blood:3:5 (expr 0)", 10, 1)
+    assert d.contains("line 11:5")
+    // Error on the prepended namespace line maps to the first content line.
+    assert map_lines("main.blood:1:1", 10, 1).contains("line 10")
+    // Fragment: two fixture lines precede the snippet.
+    assert map_lines("main.blood:4:2", 20, 2).contains("line 21")
+}
+
+test "redaction removes absolute paths" {
+    let r = redact("error in /tmp/work/b1/main.blood and /repo/x", "/repo", "/tmp/work")
+    assert !r.contains("/tmp/work")
+    assert !r.contains("/repo")
+}
+
+test "json escaping" {
+    assert json_escape("a\"b\\c\nd") == "a\\\"b\\\\c\\nd"
+}
