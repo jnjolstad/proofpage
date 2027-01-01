@@ -56,6 +56,15 @@ Only fenced blocks whose info string starts with `blood` are checked. Backtick a
 | `blood skip` | Reported as skipped, never as passed. |
 | `blood include=PATH` | The displayed block must match the repository file PATH, which is then checked. |
 
+### Includes and fragments in package or workspace context
+
+- `blood include=PATH` first checks that the displayed block matches the repository file. Proofpage then looks upwards from that file for the nearest `package.blood` or `workspace.blood`. If a workspace is found, the file is checked from the workspace root, so dependencies on sibling packages and vendored packages resolve. Otherwise it is checked from the package directory. A file that is not inside any package is checked on its own in a temporary package, as before.
+- `blood fragment fixture=NAME` works the same way when the fixture file is inside a package or workspace. Proofpage copies that package or workspace into its temporary work directory, writes the wrapped fragment there as a temporary `.blood` file, and checks it in that copy. The checked repository is never written to. A fixture outside any package is checked in a temporary package.
+- These in-context compiler runs can read the caller's Blood package cache (`$XDG_CACHE_HOME`, or `$HOME/.cache`) so that locked dependencies resolve offline. They still run with a private `HOME` and without CI secrets.
+- With `--allow-run`, tests in included files and fragments are run with `blood test` in the same context.
+- Diagnostics from included files and context fragments are mapped back to the line in the Markdown file.
+- A `blood run` block is built and executed as a program, and its stdout is compared with the following `text` block. It needs a `main` function.
+
 A complete block keeps its own `namespace`; if it has none, a default namespace is prepended and line numbers are adjusted. A `test "..."` shares the function namespace in Blood, so a test whose name equals a function name is a duplicate definition.
 
 ## Configuration
