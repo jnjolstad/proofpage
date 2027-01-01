@@ -1,0 +1,327 @@
+/// Configuration file (proofpage.json), glob matching and repository path safety.
+namespace proofpage
+
+pub struct Config {
+    /// Markdown globs, relative to the repository root.
+    pub docs: Vec<str>
+    /// Compiler versions to check with, e.g. "0.0.28".
+    pub compilers: Vec<str>
+    /// Versions whose failure fails the run. Defaults to all compilers.
+    pub required: Vec<str>
+    /// Fixture name -> repository-relative template path containing {{snippet}}.
+    pub fixtures: Vec<(str, str)>
+    /// Per-compiler-run timeout in milliseconds.
+    pub timeout_ms: u64
+    /// Namespace prepended to complete blocks that declare none.
+    pub default_namespace: str
+    /// Allow a run that finds no Blood blocks to succeed.
+    pub allow_empty: bool
+}
+
+pub struct Fail {
+    pub code: u8
+    pub message: str
+}
+
+pub fn fail_usage(message: str) -> Fail {
+    Fail { code: 2, message: message.clone() }
+}
+
+pub fn default_config() -> Config {
+    Config {
+        docs: ["README.md", "docs/**/*.md"],
+        compilers: ["0.0.29"],
+        required: ["0.0.29"],
+        fixtures: [],
+        timeout_ms: 120000,
+        default_namespace: "proofpage_example",
+        allow_empty: false,
+    }
+}
+
+/// Normalizes Windows separators to "/" for repository-relative paths.
+pub fn norm_path(p: str) -> str {
+    let out = ""
+    for i in 0..p.len() {
+        let b = p.byte(i)
+        if b == '\\' {
+            out.push_byte('/')
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out
+}
+
+/// True for absolute paths (POSIX, UNC or a Windows drive).
+pub fn is_absolute_path(p: str) -> bool {
+    let n = norm_path(p)
+    if n.starts_with("/") {
+        return true
+    }
+    if n.len() >= 2 && n.byte(1) == ':' {
+        let c = n.byte(0)
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+    }
+    false
+}
+
+/// True when a relative path contains a ".." component.
+pub fn has_dotdot(p: str) -> bool {
+    let parts = norm_path(p).split("/")
+    for part in parts {
+        if part == ".." {
+            return true
+        }
+    }
+    false
+}
+
+/// Glob match supporting "*", "**" and "?". Paths use "/".
+pub fn glob_match(pattern: str, path: str) -> bool {
+    glob_at(norm_path(pattern), norm_path(path), 0, 0)
+}
+
+priv fn glob_at(p: str, s: str, pi: u64, si: u64) -> bool {
+    let i = pi
+    let j = si
+    while i < p.len() {
+        let c = p.byte(i)
+        if c == '*' {
+            let double = i + 1 < p.len() && p.byte(i + 1) == '*'
+            if double {
+                let rest = i + 2
+                // "**/" may also match zero directories.
+                if rest < p.len() && p.byte(rest) == '/' {
+                    if glob_at(p, s, rest + 1, j) {
+                        return true
+                    }
+                }
+                let k = j
+                while k <= s.len() {
+                    if glob_at(p, s, rest, k) {
+                        return true
+                    }
+                    k += 1
+                }
+                return false
+            }
+            let k = j
+            while true {
+                if glob_at(p, s, i + 1, k) {
+                    return true
+                }
+                if k >= s.len() || s.byte(k) == '/' {
+                    return false
+                }
+                k += 1
+            }
+        } else if c == '?' {
+            if j >= s.len() || s.byte(j) == '/' {
+                return false
+            }
+            i += 1
+            j += 1
+        } else {
+            if j >= s.len() || s.byte(j) != c {
+                return false
+            }
+            i += 1
+            j += 1
+        }
+    }
+    j == s.len()
+}
+
+pub fn any_glob(patterns: Vec<str>, path: str) -> bool {
+    for p in patterns {
+        if glob_match(p, path) {
+            return true
+        }
+    }
+    false
+}
+
+/// "0.0.29" style versions only (no leading v).
+pub fn valid_version(v: str) -> bool {
+    let parts = v.split(".")
+    if parts.len() != 3 {
+        return false
+    }
+    for part in parts {
+        if part.is_empty() {
+            return false
+        }
+        for i in 0..part.len() {
+            let b = part.byte(i)
+            if b < '0' || b > '9' {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn str_list(v: std.json.Value, key: str) -> Result<Vec<str>, Fail> {
+    let out: Vec<str> = []
+    if !v.is_array() {
+        return .Err(fail_usage("config: '${key}' must be an array of strings"))
+    }
+    for i in 0..v.len() {
+        if v.at_view(i) is .Some(item) {
+            if item.as_str() is .Some(s) {
+                out.push(s.clone())
+            } else {
+                return .Err(fail_usage("config: '${key}' must contain only strings"))
+            }
+        }
+    }
+    .Ok(out)
+}
+
+/// Parses proofpage.json text.
+pub fn parse_config(text: str) -> Result<Config, Fail> {
+    let cfg = default_config()
+    let parsed: Result<std.json.Value, std.json.Bad> = try { std.json.Value.parse(text)? }
+    let v = match parsed {
+        .Ok(x) => x,
+        .Err(e) => return .Err(fail_usage("config: invalid JSON: ${e.format()}")),
+    }
+    if !v.is_object() {
+        return .Err(fail_usage("config: top level must be an object"))
+    }
+    if v.get_view("docs") is .Some(d) {
+        cfg.docs = str_list(d, "docs")?
+    }
+    let compilers_set = false
+    if v.get_view("compilers") is .Some(c) {
+        cfg.compilers = str_list(c, "compilers")?
+        compilers_set = true
+    }
+    if v.get_view("required") is .Some(rq) {
+        cfg.required = str_list(rq, "required")?
+    } else if compilers_set {
+        cfg.required = cfg.compilers.clone()
+    }
+    if v.get_view("fixtures") is .Some(f) {
+        if !f.is_object() {
+            return .Err(fail_usage("config: 'fixtures' must be an object of name -> path"))
+        }
+        // Object members in source order.
+        let names = object_keys(text, "fixtures")
+        for name in names {
+            if f.get_view(name) is .Some(p) {
+                if p.as_str() is .Some(ps) {
+                    cfg.fixtures.push((name.clone(), ps.clone()))
+                } else {
+                    return .Err(fail_usage("config: fixture '${name}' path must be a string"))
+                }
+            }
+        }
+    }
+    if v.get_view("timeout_ms") is .Some(t) {
+        if t.as_u64() is .Some(n) {
+            if n == 0 {
+                return .Err(fail_usage("config: 'timeout_ms' must be positive"))
+            }
+            cfg.timeout_ms = n
+        } else {
+            return .Err(fail_usage("config: 'timeout_ms' must be a positive integer"))
+        }
+    }
+    if v.get_view("default_namespace") is .Some(d) {
+        if d.as_str() is .Some(s) {
+            cfg.default_namespace = s.clone()
+        } else {
+            return .Err(fail_usage("config: 'default_namespace' must be a string"))
+        }
+    }
+    if v.get_view("allow_empty") is .Some(a) {
+        if a.as_bool() is .Some(b) {
+            cfg.allow_empty = b
+        } else {
+            return .Err(fail_usage("config: 'allow_empty' must be true or false"))
+        }
+    }
+    if cfg.compilers.is_empty() {
+        return .Err(fail_usage("config: 'compilers' must list at least one version"))
+    }
+    for c in cfg.compilers {
+        if !valid_version(c) {
+            return .Err(fail_usage("config: compiler version '${c}' must be an explicit X.Y.Z version"))
+        }
+    }
+    for rq in cfg.required {
+        if !cfg.compilers.contains(rq) {
+            return .Err(fail_usage("config: required version '${rq}' is not in 'compilers'"))
+        }
+    }
+    .Ok(cfg)
+}
+
+/// Extracts the keys of a top-level object member that is itself an object, in source order.
+/// A small scanner: finds "member" then reads string keys at depth 1 until the matching brace.
+priv fn object_keys(text: str, member: str) -> Vec<str> {
+    let keys: Vec<str> = []
+    let needle = "\"${member}\""
+    let found = try text.find(needle)
+    let start = match found {
+        .Ok(at) => at + needle.len(),
+        .Err(_) => return keys,
+    }
+    let i = start
+    while i < text.len() && text.byte(i) != '{' {
+        if text.byte(i) != ':' && !is_ws(text.byte(i)) {
+            return keys
+        }
+        i += 1
+    }
+    if i >= text.len() {
+        return keys
+    }
+    i += 1
+    let depth: u64 = 1
+    let expect_key = true
+    while i < text.len() && depth > 0 {
+        let b = text.byte(i)
+        if b == '"' {
+            let j = i + 1
+            let s = ""
+            while j < text.len() && text.byte(j) != '"' {
+                if text.byte(j) == '\\' && j + 1 < text.len() {
+                    j += 1
+                }
+                s.push_byte(text.byte(j))
+                j += 1
+            }
+            if depth == 1 && expect_key {
+                keys.push(s)
+                expect_key = false
+            }
+            i = j + 1
+            continue
+        }
+        if b == '{' || b == '[' {
+            depth += 1
+        } else if b == '}' || b == ']' {
+            depth -= 1
+        } else if b == ',' && depth == 1 {
+            expect_key = true
+        }
+        i += 1
+    }
+    keys
+}
+
+priv fn is_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+pub fn fixture_path(cfg: Config, name: str) -> Option<str> {
+    for f in cfg.fixtures {
+        if f.0 == name {
+            return .Some(f.1.clone())
+        }
+    }
+    .None
+}

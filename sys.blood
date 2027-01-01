@@ -1,0 +1,265 @@
+/// Repository file discovery, safe path resolution and compiler lookup/installation.
+namespace proofpage
+
+priv const SKIP_DIRS: [str; 7] = [".git", "node_modules", "target", "dist", ".blood", ".wrangler", ".proofpage-cache"]
+
+pub fn path_join(a: str, b: str) -> str {
+    if a.is_empty() {
+        return b.clone()
+    }
+    if a.ends_with("/") {
+        return "${a}${b}"
+    }
+    "${a}/${b}"
+}
+
+priv fn skip_dir(name: str) -> bool {
+    for d in SKIP_DIRS {
+        if d == name {
+            return true
+        }
+    }
+    false
+}
+
+/// Lists repository-relative files (with "/") under root, recursively, without following symlinks.
+pub fn list_files(root: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    walk(root, "", mut out, 0)
+    out
+}
+
+priv fn walk(root: str, rel: str, mut out: Vec<str>, depth: u64) needs { std.sys.Fs } {
+    if depth > 32 {
+        return
+    }
+    let dir = if rel.is_empty() { root.clone() } else { path_join(root, rel) }
+    let entries = std.sys.Fs.list(dir) catch {
+        std.sys.IoError { .. } => return,
+    }
+    for e in entries {
+        let name = e.name.clone()
+        let child_rel = if rel.is_empty() { name.clone() } else { "${rel}/${name}" }
+        let child = path_join(root, child_rel)
+        let st = std.sys.Fs.lstat(child) catch {
+            std.sys.IoError { .. } => continue,
+        }
+        if st.kind is .Symlink {
+            continue
+        } else if st.kind is .Dir {
+            if skip_dir(name) {
+                continue
+            }
+            walk(root, child_rel, mut out, depth + 1)
+        } else {
+            out.push(child_rel)
+        }
+    }
+}
+
+/// Resolves a repository-relative path and rejects anything that escapes the repository,
+/// including through symlinks. Returns the absolute path.
+pub fn safe_repo_path(root: str, rel: str) -> Result<str, str> needs { std.sys.Fs } {
+    let p = norm_path(rel)
+    if p.is_empty() {
+        return .Err("empty path".clone())
+    }
+    if is_absolute_path(p) {
+        return .Err("'${rel}' is absolute; paths must be relative to the repository".clone())
+    }
+    if has_dotdot(p) {
+        return .Err("'${rel}' escapes the repository".clone())
+    }
+    let root_real = std.sys.Fs.resolve(root) catch {
+        std.sys.IoError { .. } => return .Err("cannot resolve repository root".clone()),
+    }
+    let full = path_join(root, p)
+    let real = std.sys.Fs.resolve(full) catch {
+        std.sys.IoError { .. } => return .Err("'${rel}' does not exist".clone()),
+    }
+    let prefix = if root_real.ends_with("/") { root_real.clone() } else { "${root_real}/" }
+    if real != root_real && !real.starts_with(prefix) {
+        return .Err("'${rel}' escapes the repository through a symlink".clone())
+    }
+    .Ok(real)
+}
+
+pub struct ProcResult {
+    pub code: i32
+    pub stdout: str
+    pub stderr: str
+    pub timed_out: bool
+    pub spawn_failed: bool
+}
+
+/// Runs a program with an explicit minimal environment and timeout.
+pub fn run_clean(program: str, args: Vec<str>, cwd: str, env: Vec<str>, timeout_ms: u64) -> ProcResult needs { std.sys.Process } {
+    let cmd = std.sys.command("/usr/bin/env")
+    std.sys.arg(mut cmd, "-i")
+    for e in env {
+        std.sys.arg(mut cmd, e)
+    }
+    std.sys.arg(mut cmd, program)
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    if !cwd.is_empty() {
+        std.sys.in_dir(mut cmd, cwd)
+    }
+    std.sys.timeout(mut cmd, timeout_ms * 1000000)
+    let out = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { .. } => return ProcResult { code: -1, stdout: "", stderr: "cannot start ${program}", timed_out: false, spawn_failed: true },
+    }
+    let code: i32 = if out.status is .Code { code: c } {
+        c.to_i32()
+    } else if out.status is .Signal { number } {
+        128 + number.to_i32()
+    } else {
+        -1
+    }
+    // env exits 127 when the program cannot be found or executed.
+    let failed = code == 127 && out.stderr.contains("env:")
+    ProcResult { code, stdout: out.stdout.clone(), stderr: out.stderr.clone(), timed_out: out.timed_out, spawn_failed: failed }
+}
+
+pub fn base_env(home: str) -> Vec<str> {
+    ["PATH=/usr/local/bin:/usr/bin:/bin", "HOME=${home}", "TMPDIR=${home}", "LANG=C.UTF-8", "NO_COLOR=1"]
+}
+
+/// Directory holding Proofpage's compiler cache.
+pub fn cache_dir() -> str needs { std.sys.Env } fails { Fail } {
+    if std.sys.Env.var("PROOFPAGE_CACHE") is .Some(v) && !v.is_empty() {
+        return v
+    }
+    if std.sys.Env.var("XDG_CACHE_HOME") is .Some(v) && !v.is_empty() {
+        return path_join(v, "proofpage")
+    }
+    if std.sys.home_dir() is .Some(h) {
+        return path_join(h, ".cache/proofpage")
+    }
+    fail fail_usage("cannot find a cache directory; set PROOFPAGE_CACHE")
+}
+
+pub fn host_asset() -> str needs { std.sys.Env } fails { Fail } {
+    if std.sys.host_is_windows() {
+        fail fail_usage("Windows is not supported by this Proofpage build yet")
+    }
+    let arch = std.sys.Env.var("PROOFPAGE_ARCH") ?? ""
+    if !arch.is_empty() {
+        if arch == "arm64" {
+            return "linux-arm64"
+        }
+        return "linux-x86_64"
+    }
+    "linux-x86_64"
+}
+
+/// Finds an installed compiler for an explicit version without downloading.
+pub fn find_compiler(version: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } fails { Fail } {
+    let cached = path_join(path_join(cache_dir()?, "toolchains"), "v${version}/blood")
+    if std.sys.Fs.exists(cached) ?? false {
+        return .Some(cached)
+    }
+    if std.sys.home_dir() is .Some(h) {
+        let installed = path_join(h, ".blood/toolchains/v${version}/blood")
+        if std.sys.Fs.exists(installed) ?? false {
+            return .Some(installed)
+        }
+    }
+    .None
+}
+
+priv fn release_base(version: str) -> str needs { std.sys.Env } {
+    std.sys.Env.var("PROOFPAGE_RELEASE_BASE") ?? "https://github.com/anomalyco/blood/releases/download"
+}
+
+/// Downloads the official archive for an explicit version, verifies SHA256SUMS.txt and extracts it.
+pub fn install_compiler(version: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Fail } {
+    if !valid_version(version) {
+        fail fail_usage("compiler version '${version}' must be an explicit X.Y.Z version")
+    }
+    let asset_kind = host_asset()?
+    let ext = if asset_kind.starts_with("linux") { "tar.gz" } else { "zip" }
+    let asset = "blood-${version}-${asset_kind}.${ext}"
+    let base = "${release_base(version)}/v${version}"
+    let tmp = path_join(std.sys.temp_dir(), "proofpage-dl-${version}-${std.sys.Process.pid()}")
+    std.sys.Fs.make_dir_all(tmp) catch {
+        std.sys.IoError { .. } => fail fail_usage("cannot create ${tmp}"),
+    }
+    let env = base_env(tmp)
+    let archive = path_join(tmp, asset)
+    let sums = path_join(tmp, "SHA256SUMS.txt")
+    let dl1 = run_clean("/usr/bin/curl", ["-fsSL", "--proto", "=https,file", "-o", archive.clone(), "${base}/${asset}"], tmp, env.clone(), 600000)
+    if dl1.code != 0 {
+        let _ = try std.sys.Fs.remove_tree(tmp)
+        fail fail_usage("cannot download ${asset} for Blood ${version}")
+    }
+    let dl2 = run_clean("/usr/bin/curl", ["-fsSL", "--proto", "=https,file", "-o", sums.clone(), "${base}/SHA256SUMS.txt"], tmp, env.clone(), 600000)
+    if dl2.code != 0 {
+        let _ = try std.sys.Fs.remove_tree(tmp)
+        fail fail_usage("cannot download SHA256SUMS.txt for Blood ${version}")
+    }
+    let sums_text = std.sys.Fs.read_text(sums.clone()) catch {
+        std.sys.IoError { .. } => fail fail_usage("cannot read SHA256SUMS.txt"),
+        std.Malformed { .. } => fail fail_usage("SHA256SUMS.txt is not UTF-8"),
+    }
+    let expected = ""
+    for line in split_lines(sums_text) {
+        let parts = line.trim().split(" ")
+        let name = parts[parts.len() - 1].clone()
+        if name == asset || name == "*${asset}" {
+            expected = parts[0].clone()
+        }
+    }
+    if expected.len() != 64 {
+        let _ = try std.sys.Fs.remove_tree(tmp)
+        fail fail_usage("SHA256SUMS.txt for Blood ${version} has no entry for ${asset}")
+    }
+    let sum = run_clean("/usr/bin/sha256sum", [archive.clone()], tmp, env.clone(), 120000)
+    let actual = ""
+    if sum.code == 0 {
+        let p = sum.stdout.trim().split(" ")
+        actual = p[0].clone()
+    }
+    if actual != expected {
+        let _ = try std.sys.Fs.remove_tree(tmp)
+        fail fail_usage("checksum mismatch for ${asset}: expected ${expected}, got ${actual}")
+    }
+    let dest = path_join(path_join(cache_dir()?, "toolchains"), "v${version}")
+    std.sys.Fs.make_dir_all(dest) catch {
+        std.sys.IoError { .. } => fail fail_usage("cannot create ${dest}"),
+    }
+    let ex = run_clean("/usr/bin/tar", ["-xzf", archive.clone(), "-C", dest.clone()], tmp, env.clone(), 600000)
+    let _ = try std.sys.Fs.remove_tree(tmp)
+    if ex.code != 0 {
+        fail fail_usage("cannot extract ${asset}")
+    }
+    let bin = path_join(dest, "blood")
+    if !(std.sys.Fs.exists(bin) ?? false) {
+        fail fail_usage("extracted ${asset} has no blood binary")
+    }
+    bin
+}
+
+/// Returns the compiler binary for a version, installing it when allowed.
+pub fn compiler_for(version: str, offline: bool) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Fail } {
+    if find_compiler(version)? is .Some(p) {
+        return p
+    }
+    if offline {
+        fail fail_usage("Blood ${version} is not installed and --offline was given")
+    }
+    install_compiler(version)?
+}
+
+/// Confirms the binary reports the requested version when run with BLOOD_TOOLCHAIN set to it.
+pub fn verify_compiler(bin: str, version: str, home: str) -> Result<(), str> needs { std.sys.Process } {
+    let env = base_env(home)
+    env.push("BLOOD_TOOLCHAIN=${version}")
+    let r = run_clean(bin, ["--version"], home, env, 60000)
+    let text = r.stdout.trim().clone()
+    if r.code == 0 && text.starts_with("blood ${version} ") || text == "blood ${version}" {
+        return .Ok(())
+    }
+    .Err("compiler ${bin} did not report Blood ${version}: ${text} ${r.stderr.trim()}")
+}

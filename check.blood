@@ -1,0 +1,389 @@
+/// Checking Blood blocks with pinned compilers and mapping diagnostics to Markdown lines.
+namespace proofpage
+
+@derive(Eq, Show)
+pub enum Status {
+    Pass
+    Fail
+    Skip
+}
+
+pub fn status_name(s: Status) -> str {
+    match s {
+        .Pass => "pass",
+        .Fail => "fail",
+        .Skip => "skip",
+    }
+}
+
+pub struct Outcome {
+    pub file: str
+    pub line: u64
+    pub compiler: str
+    pub mode: str
+    pub status: Status
+    pub diagnostic: str
+}
+
+pub fn mode_name(m: Mode) -> str {
+    match m {
+        .Complete => "complete",
+        .Fragment { .. } => "fragment",
+        .Fail { .. } => "fail",
+        .Run => "run",
+        .Skip => "skip",
+        .Include { .. } => "include",
+    }
+}
+
+pub struct Compiler {
+    pub version: str
+    pub bin: str
+}
+
+pub struct CheckOptions {
+    pub root: str
+    pub allow_run: bool
+    pub work_dir: str
+}
+
+priv const DIAG_LIMIT: u64 = 600
+
+pub fn truncate(s: str, limit: u64) -> str {
+    if s.len() <= limit {
+        return s.clone()
+    }
+    let cut = limit
+    while cut > 0 && (s.byte(cut) & 0xC0) == 0x80 {
+        cut -= 1
+    }
+    "${s[0..cut]}..."
+}
+
+pub fn replace_all(s: str, from: str, to: str) -> str {
+    if from.is_empty() {
+        return s.clone()
+    }
+    let out = ""
+    let i: u64 = 0
+    while i < s.len() {
+        if i + from.len() <= s.len() && s[i..i + from.len()] == from {
+            out.push(to)
+            i += from.len()
+        } else {
+            out.push_byte(s.byte(i))
+            i += 1
+        }
+    }
+    out
+}
+
+/// Removes absolute paths from diagnostics.
+pub fn redact(text: str, root: str, work: str) -> str {
+    let out = text.clone()
+    if !work.is_empty() {
+        out = replace_all(out, work, "<work>")
+    }
+    if !root.is_empty() && root != "/" {
+        out = replace_all(out, root, ".")
+    }
+    out
+}
+
+/// True when the source declares its own namespace.
+pub fn has_namespace(src: str) -> bool {
+    for line in split_lines(src) {
+        let t = line.trim()
+        if t.starts_with("namespace ") {
+            return true
+        }
+    }
+    false
+}
+
+pub fn has_tests(src: str) -> bool {
+    for line in split_lines(src) {
+        let t = line.trim()
+        if t.starts_with("test \"") {
+            return true
+        }
+    }
+    false
+}
+
+priv fn count_placeholder(t: str) -> u64 {
+    let n: u64 = 0
+    let i: u64 = 0
+    while i + 11 <= t.len() {
+        if t[i..i + 11] == "{{snippet}}" {
+            n += 1
+            i += 11
+        } else {
+            i += 1
+        }
+    }
+    n
+}
+
+priv fn newlines(s: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..s.len() {
+        if s.byte(i) == '\n' {
+            n += 1
+        }
+    }
+    n
+}
+
+/// Wraps a fragment in its fixture. Returns (source, lines before the snippet).
+pub fn apply_fixture(template: str, snippet: str) -> Result<(str, u64), str> {
+    let t = replace_all(template, "\r\n", "\n")
+    let n = count_placeholder(t)
+    if n != 1 {
+        return .Err("fixture must contain exactly one {{snippet}} placeholder, found ${n}".clone())
+    }
+    let at = match try t.find("{{snippet}}") {
+        .Ok(x) => x,
+        .Err(_) => return .Err("fixture placeholder not found".clone()),
+    }
+    let before = t[0..at].clone()
+    let after = t[at + 11..t.len()].clone()
+    let snip = replace_all(snippet, "\r\n", "\n")
+    .Ok(("${before}${snip}${after}", newlines(before)))
+}
+
+pub struct Prepared {
+    pub source: str
+    /// Generated line = markdown line - content_line + 1 + offset.
+    pub offset: u64
+    pub error: Option<str>
+}
+
+priv fn prep_error(e: str) -> Prepared {
+    Prepared { source: "", offset: 0, error: .Some(e.clone()) }
+}
+
+pub fn normalize_block(s: str) -> str {
+    let t = replace_all(s, "\r\n", "\n")
+    let lines = split_lines(t)
+    let out = ""
+    for i in 0..lines.len() {
+        if i > 0 {
+            out.push("\n")
+        }
+        out.push(lines[i].trim_end())
+    }
+    out.trim().clone()
+}
+
+priv fn with_namespace(src: str, cfg: Config) -> Prepared {
+    if has_namespace(src) {
+        return Prepared { source: src.clone(), offset: 0, error: .None }
+    }
+    Prepared { source: "namespace ${cfg.default_namespace}\n${src}\n", offset: 1, error: .None }
+}
+
+/// Builds the source to compile for a block.
+pub fn prepare(bb: BloodBlock, cfg: Config, opts: CheckOptions) -> Prepared needs { std.sys.Fs } {
+    let content = bb.block.content.clone()
+    if bb.mode is .Fragment { fixture } {
+        let .Some(rel) = fixture_path(cfg, fixture) else {
+            return prep_error("unknown fixture '${fixture}'")
+        }
+        let path = match safe_repo_path(opts.root, rel) {
+            .Ok(p) => p,
+            .Err(e) => return prep_error("fixture '${fixture}': ${e}"),
+        }
+        let template = std.sys.Fs.read_text(path) catch {
+            std.sys.IoError { .. } => return prep_error("cannot read fixture '${fixture}'"),
+            std.Malformed { .. } => return prep_error("fixture '${fixture}' is not UTF-8"),
+        }
+        return match apply_fixture(template, content) {
+            .Ok((src, off)) => Prepared { source: src, offset: off, error: .None },
+            .Err(e) => prep_error("fixture '${fixture}': ${e}"),
+        }
+    }
+    if bb.mode is .Include { path: rel } {
+        let path = match safe_repo_path(opts.root, rel) {
+            .Ok(p) => p,
+            .Err(e) => return prep_error("include: ${e}"),
+        }
+        let file = std.sys.Fs.read_text(path) catch {
+            std.sys.IoError { .. } => return prep_error("include: cannot read '${rel}'"),
+            std.Malformed { .. } => return prep_error("include: '${rel}' is not UTF-8"),
+        }
+        if normalize_block(content) != normalize_block(file) {
+            return prep_error("include: displayed block does not match '${rel}'")
+        }
+        return with_namespace(file, cfg)
+    }
+    with_namespace(content, cfg)
+}
+
+/// The namespace declared by the source, or "".
+priv fn namespace_of(src: str) -> str {
+    for line in split_lines(src) {
+        let t = line.trim().clone()
+        if t.starts_with("namespace ") {
+            let rest = t[10..t.len()].trim().clone()
+            let end: u64 = 0
+            while end < rest.len() && rest.byte(end) != ' ' && rest.byte(end) != ';' {
+                end += 1
+            }
+            return rest[0..end].clone()
+        }
+    }
+    ""
+}
+
+priv fn write_package(dir: str, version: str, source: str) -> Result<(), str> needs { std.sys.Fs } {
+    std.sys.Fs.make_dir_all(dir) catch {
+        std.sys.IoError { .. } => return .Err("cannot create temporary package".clone()),
+    }
+    let ns = namespace_of(source)
+    let ns = if ns.is_empty() { "proofpage_example".clone() } else { ns }
+    let manifest = "Package {\n    name: \"proofpage_example\"\n    version: \"0.1.0\"\n    entry: \"${ns}.main\"\n    toolchain: \"${version}\"\n    caps: [.Fs, .Env, .Process, .Stdio]\n}\n"
+    std.sys.write_text(path_join(dir, "package.blood"), manifest) catch {
+        std.sys.IoError { .. } => return .Err("cannot write temporary manifest".clone()),
+    }
+    std.sys.write_text(path_join(dir, "main.blood"), source) catch {
+        std.sys.IoError { .. } => return .Err("cannot write temporary source".clone()),
+    }
+    .Ok(())
+}
+
+pub struct RunResult {
+    pub ok: bool
+    pub infra: bool
+    pub output: str
+    pub stdout: str
+}
+
+/// Runs one compiler command in a temporary package with BLOOD_TOOLCHAIN set explicitly.
+pub fn run_compiler(c: Compiler, dir: str, args: Vec<str>, timeout_ms: u64, home: str) -> RunResult needs { std.sys.Process } {
+    let env = base_env(home)
+    env.push("BLOOD_TOOLCHAIN=${c.version}")
+    env.push("BLOOD_OFFLINE=1")
+    let r = run_clean(c.bin, args, dir, env, timeout_ms)
+    let output = r.stdout.clone()
+    output.push(r.stderr)
+    if r.timed_out {
+        return RunResult { ok: false, infra: true, output: "timed out after ${timeout_ms} ms\n${output}", stdout: r.stdout.clone() }
+    }
+    if r.spawn_failed {
+        return RunResult { ok: false, infra: true, output: "cannot start compiler: ${output}", stdout: r.stdout.clone() }
+    }
+    RunResult { ok: r.code == 0, infra: false, output, stdout: r.stdout.clone() }
+}
+
+priv fn parse_u64(s: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..s.len() {
+        n = n * 10 + (s.byte(i) - '0').to_u64()
+    }
+    n
+}
+
+/// Maps "main.blood:L" references in diagnostics back to Markdown lines.
+pub fn map_lines(diag: str, content_line: u64, offset: u64) -> str {
+    let needle = "main.blood:"
+    let out = ""
+    let i: u64 = 0
+    while i < diag.len() {
+        if i + needle.len() <= diag.len() && diag[i..i + needle.len()] == needle {
+            let j = i + needle.len()
+            let k = j
+            while k < diag.len() && diag.byte(k) >= '0' && diag.byte(k) <= '9' {
+                k += 1
+            }
+            if k > j {
+                let n = parse_u64(diag[j..k])
+                let md = if n > offset { content_line + n - 1 - offset } else { content_line }
+                out.push("line ${md}")
+                i = k
+                continue
+            }
+        }
+        out.push_byte(diag.byte(i))
+        i += 1
+    }
+    out
+}
+
+priv fn clean_diag(text: str, content_line: u64, offset: u64, root: str, work: str) -> str {
+    truncate(map_lines(redact(text.trim(), root, work), content_line, offset), DIAG_LIMIT)
+}
+
+priv fn outcome(file: str, line: u64, c: Compiler, mode: str, status: Status, diag: str) -> Outcome {
+    Outcome { file: file.clone(), line, compiler: c.version.clone(), mode: mode.clone(), status: status.clone(), diagnostic: diag.clone() }
+}
+
+/// Checks one Blood block with one compiler.
+pub fn check_block(bb: BloodBlock, file: str, c: Compiler, cfg: Config, opts: CheckOptions, seq: u64) -> Outcome needs { std.sys.Fs, std.sys.Process } {
+    let line = bb.block.content_line
+    let mode = mode_name(bb.mode)
+    if bb.mode is .Skip {
+        return outcome(file, line, c, mode, .Skip, "skipped by blood skip")
+    }
+    if bb.mode_error is .Some(e) {
+        return outcome(file, line, c, mode, .Fail, e)
+    }
+    if bb.mode is .Run && !opts.allow_run {
+        return outcome(file, line, c, mode, .Skip, "run block not executed (pass --allow-run)")
+    }
+    let prep = prepare(bb, cfg, opts)
+    if prep.error is .Some(e) {
+        return outcome(file, line, c, mode, .Fail, e)
+    }
+    let dir = path_join(opts.work_dir, "b${seq}-${c.version}")
+    let home = path_join(opts.work_dir, "home")
+    if write_package(dir, c.version, prep.source) is .Err(e) {
+        return outcome(file, line, c, mode, .Fail, e)
+    }
+    let _ = try std.sys.Fs.make_dir_all(home)
+    let checked = run_compiler(c, dir, ["check", "--no-color"], cfg.timeout_ms, home)
+    let result = outcome(file, line, c, mode, .Pass, "")
+    if bb.mode is .Fail { text } {
+        if checked.infra {
+            result = outcome(file, line, c, mode, .Fail, clean_diag("infrastructure error: ${checked.output}", line, prep.offset, opts.root, opts.work_dir))
+        } else if checked.ok {
+            result = outcome(file, line, c, mode, .Fail, "expected a compiler error containing '${text}', but the block compiled")
+        } else if !checked.output.contains(text) {
+            result = outcome(file, line, c, mode, .Fail, clean_diag("expected error containing '${text}', got: ${checked.output}", line, prep.offset, opts.root, opts.work_dir))
+        }
+    } else if !checked.ok {
+        let prefix = if checked.infra { "infrastructure error: " } else { "" }
+        result = outcome(file, line, c, mode, .Fail, clean_diag("${prefix}${checked.output}", line, prep.offset, opts.root, opts.work_dir))
+    } else if bb.mode is .Run {
+        result = run_and_compare(bb, file, c, cfg, opts, dir, home, prep, mode.clone())
+    } else if opts.allow_run && has_tests(prep.source) {
+        let t = run_compiler(c, dir, ["test", "--no-color"], cfg.timeout_ms, home)
+        if !t.ok {
+            let prefix = if t.infra { "infrastructure error: " } else { "tests failed: " }
+            result = outcome(file, line, c, mode, .Fail, clean_diag("${prefix}${t.output}", line, prep.offset, opts.root, opts.work_dir))
+        }
+    }
+    let _ = try std.sys.Fs.remove_tree(dir)
+    result
+}
+
+priv fn run_and_compare(bb: BloodBlock, file: str, c: Compiler, cfg: Config, opts: CheckOptions, dir: str, home: str, prep: Prepared, mode: str) -> Outcome needs { std.sys.Process } {
+    let line = bb.block.content_line
+    let built = run_compiler(c, dir, ["build", "-o", "proofpage_run_bin", "--no-color"], cfg.timeout_ms, home)
+    if !built.ok {
+        let prefix = if built.infra { "infrastructure error: " } else { "build failed: " }
+        return outcome(file, line, c, mode, .Fail, clean_diag("${prefix}${built.output}", line, prep.offset, opts.root, opts.work_dir))
+    }
+    let r = run_clean(path_join(dir, "proofpage_run_bin"), [], dir, base_env(home), cfg.timeout_ms)
+    if r.timed_out {
+        return outcome(file, line, c, mode, .Fail, "run timed out after ${cfg.timeout_ms} ms")
+    }
+    if r.code != 0 {
+        return outcome(file, line, c, mode, .Fail, clean_diag("program exited with ${r.code}: ${r.stderr}", line, prep.offset, opts.root, opts.work_dir))
+    }
+    let expected = bb.expected_stdout ?? ""
+    if normalize_block(r.stdout) == normalize_block(expected) {
+        return outcome(file, line, c, mode, .Pass, "")
+    }
+    outcome(file, line, c, mode, .Fail, truncate("stdout mismatch: expected '${expected.trim()}', got '${r.stdout.trim()}'", DIAG_LIMIT))
+}

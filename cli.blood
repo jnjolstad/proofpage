@@ -1,0 +1,288 @@
+/// Command-line interface and report output for Proofpage.
+namespace proofpage
+
+pub const VERSION: str = "0.1.0"
+
+pub fn usage() -> str {
+    """
+proofpage — docs example checker for Blood (independent, by Njølstad Digital)
+
+Usage:
+  proofpage check [DIR] [options]      check Blood blocks in Markdown files
+  proofpage install VERSION...         download and verify official compilers
+
+Options for check:
+  --config FILE          config file (default DIR/proofpage.json if present)
+  --compilers LIST       comma-separated explicit versions, e.g. 0.0.28,0.0.29
+  --required LIST        versions whose failure fails the run (default: all compilers)
+  --allow-run            execute 'blood run' blocks and tests (off by default)
+  --allow-empty          succeed when no Blood blocks are found
+  --offline              never download compilers
+  --format FORMAT        text (default), json or github
+  --json-out FILE        also write the JSON report to FILE
+  --summary FILE         append a Markdown job summary to FILE (e.g. $$GITHUB_STEP_SUMMARY)
+  --annotations FILE     append GitHub workflow annotations to FILE
+  --repo NAME            repository name for the JSON report (default: git remote or directory)
+  -h, --help             show this help
+  -V, --version          show the version
+
+Exit codes: 0 every required version passes; 1 failed examples; 2 usage, installation or configuration errors.
+"""
+}
+
+pub struct Args {
+    pub command: str
+    pub dir: str
+    pub config: str
+    pub compilers: Option<str>
+    pub required: Option<str>
+    pub allow_run: bool
+    pub allow_empty: bool
+    pub offline: bool
+    pub format: str
+    pub json_out: str
+    pub summary: str
+    pub annotations: str
+    pub repo: str
+    pub versions: Vec<str>
+}
+
+priv fn split_commas(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in s.split(",") {
+        let t = p.trim().clone()
+        if !t.is_empty() {
+            out.push(t)
+        }
+    }
+    out
+}
+
+pub fn parse_args(args: Vec<str>) -> Result<Args, Fail> {
+    let a = Args {
+        command: "",
+        dir: "",
+        config: "",
+        compilers: .None,
+        required: .None,
+        allow_run: false,
+        allow_empty: false,
+        offline: false,
+        format: "text",
+        json_out: "",
+        summary: "",
+        annotations: "",
+        repo: "",
+        versions: [],
+    }
+    if args.is_empty() {
+        return .Err(fail_usage("missing command; try proofpage --help"))
+    }
+    if args[0] == "-h" || args[0] == "--help" {
+        return .Ok(Args { command: "help", ..a })
+    }
+    if args[0] == "-V" || args[0] == "--version" {
+        return .Ok(Args { command: "version", ..a })
+    }
+    a.command = args[0].clone()
+    if a.command != "check" && a.command != "install" {
+        return .Err(fail_usage("unknown command '${a.command}'"))
+    }
+    let i: u64 = 1
+    while i < args.len() {
+        let arg = args[i].clone()
+        if arg == "-h" || arg == "--help" {
+            a.command = "help"
+            return .Ok(a)
+        } else if arg == "--allow-run" {
+            a.allow_run = true
+        } else if arg == "--allow-empty" {
+            a.allow_empty = true
+        } else if arg == "--offline" {
+            a.offline = true
+        } else if arg == "--json" {
+            a.format = "json"
+        } else if arg == "--config" || arg == "--compilers" || arg == "--required" || arg == "--format" || arg == "--json-out" || arg == "--summary" || arg == "--annotations" || arg == "--repo" {
+            i += 1
+            if i >= args.len() {
+                return .Err(fail_usage("${arg} needs a value"))
+            }
+            let v = args[i].clone()
+            if arg == "--config" {
+                a.config = v
+            } else if arg == "--compilers" {
+                a.compilers = .Some(v)
+            } else if arg == "--required" {
+                a.required = .Some(v)
+            } else if arg == "--format" {
+                if v != "text" && v != "json" && v != "github" {
+                    return .Err(fail_usage("--format must be text, json or github"))
+                }
+                a.format = v
+            } else if arg == "--json-out" {
+                a.json_out = v
+            } else if arg == "--summary" {
+                a.summary = v
+            } else if arg == "--annotations" {
+                a.annotations = v
+            } else {
+                a.repo = v
+            }
+        } else if arg.starts_with("-") && arg != "-" {
+            return .Err(fail_usage("unknown option '${arg}'"))
+        } else if a.command == "install" {
+            a.versions.push(arg)
+        } else if a.dir.is_empty() {
+            a.dir = arg
+        } else {
+            return .Err(fail_usage("unexpected argument '${arg}'"))
+        }
+        i += 1
+    }
+    .Ok(a)
+}
+
+pub struct Report {
+    pub repo: str
+    pub commit: str
+    pub timestamp: str
+    pub compilers: Vec<str>
+    pub required: Vec<str>
+    pub outcomes: Vec<Outcome>
+    pub warnings: Vec<str>
+}
+
+pub fn json_escape(s: str) -> str {
+    let out = ""
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '"' {
+            out.push("\\\"")
+        } else if b == '\\' {
+            out.push("\\\\")
+        } else if b == '\n' {
+            out.push("\\n")
+        } else if b == '\r' {
+            out.push("\\r")
+        } else if b == '\t' {
+            out.push("\\t")
+        } else if b < 0x20 {
+            out.push(" ")
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out
+}
+
+priv fn json_strings(items: Vec<str>) -> str {
+    let out = "["
+    for i in 0..items.len() {
+        if i > 0 {
+            out.push(", ")
+        }
+        out.push("\"${json_escape(items[i])}\"")
+    }
+    out.push("]")
+    out
+}
+
+pub fn count_status(outcomes: Vec<Outcome>, compiler: str, status: Status) -> u64 {
+    let n: u64 = 0
+    for o in outcomes {
+        if o.compiler == compiler && o.status == status {
+            n += 1
+        }
+    }
+    n
+}
+
+pub fn report_json(r: Report) -> str {
+    let out = "{\n  \"schema_version\": 1,\n  \"tool\": \"proofpage ${VERSION}\",\n"
+    out.push("  \"repository\": \"${json_escape(r.repo)}\",\n  \"commit\": \"${json_escape(r.commit)}\",\n  \"timestamp\": \"${json_escape(r.timestamp)}\",\n")
+    out.push("  \"compilers\": ${json_strings(r.compilers)},\n  \"required\": ${json_strings(r.required)},\n")
+    out.push("  \"summary\": [")
+    for i in 0..r.compilers.len() {
+        let c = r.compilers[i].clone()
+        if i > 0 {
+            out.push(",")
+        }
+        out.push("\n    {\"compiler\": \"${json_escape(c)}\", \"pass\": ${count_status(r.outcomes, c, .Pass)}, \"fail\": ${count_status(r.outcomes, c, .Fail)}, \"skip\": ${count_status(r.outcomes, c, .Skip)}}")
+    }
+    out.push("\n  ],\n  \"results\": [")
+    for i in 0..r.outcomes.len() {
+        let o = r.outcomes[i].clone()
+        if i > 0 {
+            out.push(",")
+        }
+        out.push("\n    {\"file\": \"${json_escape(o.file)}\", \"line\": ${o.line}, \"compiler\": \"${json_escape(o.compiler)}\", \"mode\": \"${json_escape(o.mode)}\", \"status\": \"${status_name(o.status)}\", \"diagnostic\": \"${json_escape(o.diagnostic)}\"}")
+    }
+    out.push("\n  ],\n  \"warnings\": ${json_strings(r.warnings)}\n}\n")
+    out
+}
+
+pub fn report_text(r: Report) -> str {
+    let out = ""
+    for o in r.outcomes {
+        let tag = match o.status {
+            .Pass => "PASS",
+            .Fail => "FAIL",
+            .Skip => "SKIP",
+        }
+        out.push("${tag} ${o.file}:${o.line} [${o.compiler}] ${o.mode}")
+        if !o.diagnostic.is_empty() && !(o.status is .Pass) {
+            out.push(": ${replace_all(o.diagnostic, "\n", " | ")}")
+        }
+        out.push("\n")
+    }
+    for w in r.warnings {
+        out.push("warning: ${w}\n")
+    }
+    for c in r.compilers {
+        out.push("Blood ${c}: ${count_status(r.outcomes, c, .Pass)} passed, ${count_status(r.outcomes, c, .Fail)} failed, ${count_status(r.outcomes, c, .Skip)} skipped\n")
+    }
+    out
+}
+
+priv fn gh_escape(s: str) -> str {
+    let t = replace_all(s, "%", "%25")
+    t = replace_all(t, "\r", "%0D")
+    t = replace_all(t, "\n", "%0A")
+    t
+}
+
+priv fn gh_prop(s: str) -> str {
+    let t = gh_escape(s)
+    t = replace_all(t, ":", "%3A")
+    replace_all(t, ",", "%2C")
+}
+
+pub fn report_annotations(r: Report) -> str {
+    let out = ""
+    for o in r.outcomes {
+        if o.status is .Fail {
+            out.push("::error file=${gh_prop(o.file)},line=${o.line},title=Proofpage (Blood ${o.compiler})::${gh_escape(o.diagnostic)}\n")
+        }
+    }
+    out
+}
+
+pub fn report_summary(r: Report) -> str {
+    let out = "## Proofpage: docs examples for Blood\n\nRepository: ${r.repo} at ${r.commit}\n\n| Compiler | Required | Passed | Failed | Skipped |\n| --- | --- | --- | --- | --- |\n"
+    for c in r.compilers {
+        let req = if r.required.contains(c) { "yes" } else { "no" }
+        out.push("| ${c} | ${req} | ${count_status(r.outcomes, c, .Pass)} | ${count_status(r.outcomes, c, .Fail)} | ${count_status(r.outcomes, c, .Skip)} |\n")
+    }
+    let any = false
+    for o in r.outcomes {
+        if o.status is .Fail {
+            if !any {
+                out.push("\n### Failures\n\n")
+                any = true
+            }
+            out.push("- `${o.file}:${o.line}` (Blood ${o.compiler}, ${o.mode}): ${replace_all(o.diagnostic, "\n", " ")}\n")
+        }
+    }
+    out.push("\n")
+    out
+}

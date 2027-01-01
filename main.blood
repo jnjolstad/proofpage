@@ -1,0 +1,256 @@
+/// Proofpage entry point: discovers Markdown files, runs checks and writes reports.
+namespace proofpage
+
+priv fn git_info(root: str, args: Vec<str>) -> str needs { std.sys.Process } {
+    let r = run_clean("/usr/bin/git", args, root, ["PATH=/usr/bin:/bin", "HOME=/nonexistent", "GIT_CONFIG_NOSYSTEM=1"], 20000)
+    if r.code == 0 { r.stdout.trim().clone() } else { "" }
+}
+
+priv fn repo_name(root: str, override_name: str) -> str needs { std.sys.Process } {
+    if !override_name.is_empty() {
+        return override_name.clone()
+    }
+    let url = git_info(root, ["config", "--get", "remote.origin.url"])
+    if !url.is_empty() {
+        let u = url.clone()
+        if u.ends_with(".git") {
+            u = u[0..u.len() - 4].clone()
+        }
+        if u.ends_with("/") {
+            u = u[0..u.len() - 1].clone()
+        }
+        let parts = u.split("/")
+        if parts.len() >= 2 {
+            let owner = parts[parts.len() - 2].clone()
+            let colon = owner.split(":")
+            return "${colon[colon.len() - 1]}/${parts[parts.len() - 1]}"
+        }
+    }
+    let p = norm_path(root)
+    let parts = p.split("/")
+    parts[parts.len() - 1].clone()
+}
+
+priv fn append_file(path: str, text: str) -> Result<(), Fail> needs { std.sys.Fs } {
+    let old = if std.sys.Fs.exists(path) ?? false {
+        std.sys.Fs.read_text(path) catch {
+            std.sys.IoError { .. } => "",
+            std.Malformed { .. } => "",
+        }
+    } else {
+        ""
+    }
+    std.sys.write_text(path, "${old}${text}") catch {
+        std.sys.IoError { .. } => return .Err(fail_usage("cannot write ${path}")),
+    }
+    .Ok(())
+}
+
+priv fn do_check(a: Args) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { Fail, std.sys.IoError } {
+    let cwd = std.sys.Env.var("PWD") ?? ""
+    if cwd.is_empty() {
+        fail fail_usage("cannot determine the current directory; pass DIR")
+    }
+    let dir = if a.dir.is_empty() { cwd.clone() } else if is_absolute_path(a.dir) { a.dir.clone() } else { path_join(cwd, a.dir) }
+    let root = std.sys.Fs.resolve(dir) catch {
+        std.sys.IoError { .. } => fail fail_usage("directory '${a.dir}' does not exist"),
+    }
+    let cfg_path = if !a.config.is_empty() { a.config.clone() } else { path_join(root, "proofpage.json") }
+    let cfg = if std.sys.Fs.exists(cfg_path) ?? false {
+        let text = std.sys.Fs.read_text(cfg_path) catch {
+            std.sys.IoError { .. } => fail fail_usage("cannot read ${cfg_path}"),
+            std.Malformed { .. } => fail fail_usage("${cfg_path} is not UTF-8"),
+        }
+        parse_config(text)?
+    } else {
+        if !a.config.is_empty() {
+            fail fail_usage("config file '${a.config}' does not exist")
+        }
+        default_config()
+    }
+    if a.compilers is .Some(list) {
+        cfg.compilers = split_commas(list)
+        if a.required is .None && cfg.required != cfg.compilers {
+            cfg.required = cfg.compilers.clone()
+        }
+    }
+    if a.required is .Some(list) {
+        cfg.required = split_commas(list)
+    }
+    if a.allow_empty {
+        cfg.allow_empty = true
+    }
+    if cfg.compilers.is_empty() {
+        fail fail_usage("no compiler versions requested")
+    }
+    for c in cfg.compilers {
+        if !valid_version(c) {
+            fail fail_usage("compiler version '${c}' must be an explicit X.Y.Z version")
+        }
+    }
+    for rq in cfg.required {
+        if !cfg.compilers.contains(rq) {
+            fail fail_usage("required version '${rq}' is not in the compilers list")
+        }
+    }
+
+    // Discover Markdown files.
+    let files: Vec<str> = []
+    for f in list_files(root) {
+        if f.ends_with(".md") && any_glob(cfg.docs, f) {
+            files.push(f.clone())
+        }
+    }
+    let warnings: Vec<str> = []
+    let docs: Vec<(str, Vec<BloodBlock>)> = []
+    let total: u64 = 0
+    for f in files {
+        let text = std.sys.Fs.read_text(path_join(root, f)) catch {
+            std.sys.IoError { .. } => {
+                warnings.push("cannot read ${f}")
+                continue
+            },
+            std.Malformed { .. } => {
+                warnings.push("${f} is not UTF-8")
+                continue
+            },
+        }
+        let scan = scan_fences(text)
+        for w in scan.warnings {
+            warnings.push("${f}: ${w}")
+        }
+        let blocks = blood_blocks(scan)
+        total += blocks.len()
+        docs.push((f.clone(), blocks))
+    }
+
+    // Resolve compilers.
+    let compilers: Vec<Compiler> = []
+    let home = path_join(std.sys.temp_dir(), "proofpage-home")
+    let _ = try std.sys.Fs.make_dir_all(home)
+    for v in cfg.compilers {
+        let bin = compiler_for(v, a.offline)?
+        if verify_compiler(bin, v, home) is .Err(e) {
+            fail fail_usage(e)
+        }
+        compilers.push(Compiler { version: v.clone(), bin })
+    }
+
+    let work = path_join(std.sys.temp_dir(), "proofpage-work-${std.sys.Process.pid()}")
+    std.sys.Fs.make_dir_all(work) catch {
+        std.sys.IoError { .. } => fail fail_usage("cannot create work directory"),
+    }
+    let opts = CheckOptions { root: root.clone(), allow_run: a.allow_run, work_dir: work.clone() }
+    let outcomes: Vec<Outcome> = []
+    let seq: u64 = 0
+    for d in docs {
+        for bb in d.1 {
+            for c in compilers {
+                outcomes.push(check_block(bb, d.0, c, cfg, opts, seq))
+                seq += 1
+            }
+        }
+    }
+    let _ = try std.sys.Fs.remove_tree(work)
+
+    let commit = git_info(root, ["rev-parse", "HEAD"])
+    let ts = std.time.format_rfc3339(std.sys.Clock.wall())
+    let report = Report {
+        repo: repo_name(root, a.repo),
+        commit,
+        timestamp: ts,
+        compilers: cfg.compilers.clone(),
+        required: cfg.required.clone(),
+        outcomes,
+        warnings,
+    }
+    let json = report_json(report)
+    if a.format == "json" {
+        std.sys.Stdio.write_out(json)?
+    } else {
+        std.sys.Stdio.write_out(report_text(report))?
+        if a.format == "github" {
+            std.sys.Stdio.write_out(report_annotations(report))?
+        }
+    }
+    if !a.json_out.is_empty() {
+        std.sys.write_text(a.json_out, json) catch {
+            std.sys.IoError { .. } => fail fail_usage("cannot write ${a.json_out}"),
+        }
+    }
+    if !a.summary.is_empty() {
+        append_file(a.summary, report_summary(report))?
+    }
+    if !a.annotations.is_empty() {
+        append_file(a.annotations, report_annotations(report))?
+    }
+
+    if total == 0 && !cfg.allow_empty {
+        std.sys.Stdio.eprintln("proofpage: no Blood blocks found (use --allow-empty to allow this)")
+        return 1
+    }
+    for o in report.outcomes {
+        if o.status is .Fail && report.required.contains(o.compiler) {
+            return 1
+        }
+    }
+    0
+}
+
+priv fn do_install(a: Args) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { Fail, std.sys.IoError } {
+    if a.versions.is_empty() {
+        fail fail_usage("install needs at least one explicit version")
+    }
+    for v in a.versions {
+        let bin = compiler_for(v, false)?
+        std.sys.Stdio.write_out("Blood ${v}: ${bin}\n")?
+    }
+    0
+}
+
+pub fn execute(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
+    let parsed = parse_args(args)
+    let a = match parsed {
+        .Ok(x) => x,
+        .Err(f) => {
+            std.sys.Stdio.eprintln("proofpage: ${f.message}")
+            return f.code
+        },
+    }
+    if a.command == "help" {
+        let _ = try std.sys.Stdio.write_out(usage())
+        return 0
+    }
+    if a.command == "version" {
+        let _ = try std.sys.Stdio.write_out("proofpage ${VERSION}\n")
+        return 0
+    }
+    if a.command == "install" {
+        let code = try { do_install(a)? } catch {
+            Fail { code, message } => {
+                std.sys.Stdio.eprintln("proofpage: ${message}")
+                code
+            },
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("proofpage: cannot write output")
+                2
+            },
+        }
+        return code
+    }
+    let code = try { do_check(a)? } catch {
+        Fail { code, message } => {
+            std.sys.Stdio.eprintln("proofpage: ${message}")
+            code
+        },
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("proofpage: cannot write output")
+            2
+        },
+    }
+    code
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
+    execute(std.os.args())
+}
