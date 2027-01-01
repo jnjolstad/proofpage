@@ -2,7 +2,6 @@ Package {
     name: "proofpage"
     version: "0.1.0"
     entry: "proofpage.main"
-    toolchain: "0.0.29"
     caps: [.Fs, .Env, .Process, .Stdio, .Clock]
     test_caps: [.Fs, .Env, .Process, .Stdio, .Clock]
 }

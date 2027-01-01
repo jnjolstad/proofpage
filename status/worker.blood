@@ -1,0 +1,425 @@
+/// Proofpage status Worker: blood-web worker_v2 (BWW2) handler backed by D1.
+/// The Worker never compiles or executes user code; it only stores and shows reports.
+namespace proofpage_status
+
+pub const MAX_BODY: u32 = 262144u32
+pub const DAY_MS: i64 = 86400000i64
+
+pub struct State {
+    pub phase: u32
+    pub path: str
+    pub method: str
+    pub now_ms: i64
+    pub auth: str
+    pub token: str
+    pub body: str
+    pub project: str
+    pub repo: str
+    pub commit: str
+    pub run_id: str
+}
+
+pub const PH_AUTH_ENV: u32 = 1u32
+pub const PH_BODY: u32 = 2u32
+pub const PH_PROJECT: u32 = 3u32
+pub const PH_WRITE: u32 = 4u32
+pub const PH_LIST: u32 = 5u32
+pub const PH_DETAIL_RUNS: u32 = 6u32
+pub const PH_DETAIL_RESULTS: u32 = 7u32
+pub const PH_BADGE: u32 = 8u32
+pub const PH_FEED: u32 = 9u32
+pub const PH_CLEAN: u32 = 10u32
+
+priv fn new_state(phase: u32, path: str, method: str, now: i64) -> State {
+    State { phase, path: path.clone(), method: method.clone(), now_ms: now, auth: "", token: "", body: "", project: "", repo: "", commit: "", run_id: "" }
+}
+
+// ---------------------------------------------------------------- helpers
+
+pub fn html_escape(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '&' {
+            out.push("&amp;")
+        } else if b == '<' {
+            out.push("&lt;")
+        } else if b == '>' {
+            out.push("&gt;")
+        } else if b == '"' {
+            out.push("&quot;")
+        } else if b == '\'' {
+            out.push("&#39;")
+        } else {
+            out.push(b)
+        }
+    }
+    out
+}
+
+pub fn xml_escape(s: str) -> str {
+    html_escape(s)
+}
+
+/// Constant-time-ish comparison of two strings (length is not secret for tokens of fixed format).
+pub fn token_equal(a: str, b: str) -> bool {
+    if a.len() != b.len() || a.is_empty() {
+        return false
+    }
+    let diff: u8 = 0
+    for i in 0..a.len() {
+        diff = diff | (a.byte(i) ^ b.byte(i))
+    }
+    diff == 0
+}
+
+pub fn bearer(header: str) -> str {
+    if header.starts_with("Bearer ") {
+        return header[7..header.len()].clone()
+    }
+    ""
+}
+
+priv fn sec_headers(content_type: str) -> Vec<web.worker.Header> {
+    [
+        web.worker.Header.new("content-type", content_type),
+        web.worker.Header.new("X-Robots-Tag", "noindex, nofollow, noarchive"),
+        web.worker.Header.new("X-Content-Type-Options", "nosniff"),
+        web.worker.Header.new("Referrer-Policy", "no-referrer"),
+        web.worker.Header.new("Content-Security-Policy", "default-src 'none'; style-src 'self' 'unsafe-inline'; img-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"),
+        web.worker.Header.new("Cache-Control", "no-store"),
+    ]
+}
+
+pub fn respond(status: u16, content_type: str, body: str) -> web.worker.Step {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str(body)
+    web.worker.Step.reply(.Http { status, headers: sec_headers(content_type), body: bytes.to_bytes() })
+}
+
+priv fn page(title: str, body: str) -> str {
+    let t = html_escape(title)
+    "<!doctype html>\n<html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><meta name=\"robots\" content=\"noindex, nofollow\"><title>${t} · Proofpage</title><style>body{font-family:system-ui,sans-serif;max-width:60rem;margin:2rem auto;padding:0 1rem;color:#1d1d1f}table{border-collapse:collapse;width:100%}th,td{border-bottom:1px solid #ddd;padding:.4rem;text-align:left}.pass{color:#1a7f37}.fail{color:#cf222e}.skip{color:#6e7781}footer{margin-top:3rem;font-size:.85rem;color:#6e7781}code{font-size:.9em}</style></head><body><header><h1><a href=\"/\">Proofpage</a></h1><p>Status of Blood documentation examples. <a href=\"/feed.xml\">Atom feed</a></p></header>${body}<footer>Independent project by Njølstad Digital. Not affiliated with or endorsed by Anomaly. Blood is named only to describe compatibility or subject matter. Preview: not indexed.</footer></body></html>\n"
+}
+
+priv fn json_error(status: u16, message: str) -> web.worker.Step {
+    respond(status, "application/json; charset=utf-8", "{\"error\":\"${message}\"}")
+}
+
+// ---------------------------------------------------------------- D1 helpers
+
+priv fn stmt(sql: str, move params: Vec<web.worker.D1Value>, mode: web.worker.D1Mode) -> web.worker.D1Stmt {
+    web.worker.D1Stmt { sql: sql.clone(), params, mode }
+}
+
+priv fn rows_of(result: web.worker.D1Result) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if result.rows_json.is_empty() {
+        return out
+    }
+    if (try { std.json.Value.parse(result.rows_json)? } catch { std.json.Bad { .. } => .Null }) is v && v.is_array() {
+        for i in 0..v.len() {
+            if v.at_view(i) is .Some(row) {
+                out.push(row)
+            }
+        }
+    }
+    out
+}
+
+priv fn col_str(row: std.json.Value, key: str) -> str {
+    if row.get_view(key) is .Some(v) {
+        if v.as_str() is .Some(s) {
+            return s.clone()
+        }
+        if v.as_i64() is .Some(n) {
+            return "${n}"
+        }
+    }
+    ""
+}
+
+priv fn col_i64(row: std.json.Value, key: str) -> i64 {
+    if row.get_view(key) is .Some(v) {
+        if v.as_i64() is .Some(n) {
+            return n
+        }
+    }
+    0i64
+}
+
+priv fn d1(move s: web.worker.D1Stmt) -> web.worker.Step {
+    web.worker.Step.call(.D1Exec { binding: "DB", stmt: s })
+}
+
+// ---------------------------------------------------------------- upload validation
+
+pub struct Upload {
+    pub project: str
+    pub commit: str
+    pub run_id: str
+    pub timestamp: str
+    pub results: Vec<(str, str, i64, str, str)>
+}
+
+priv fn valid_id(s: str, max: u64) -> bool {
+    if s.is_empty() || s.len() > max {
+        return false
+    }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '.'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn valid_file(s: str) -> bool {
+    if s.is_empty() || s.len() > 300 || s.starts_with("/") || s.contains("..") || s.contains("\\") {
+        return false
+    }
+    true
+}
+
+/// Validates a schema version 1 report. Returns an error message on failure.
+pub fn parse_upload(body: str) -> Result<Upload, str> {
+    let v = try { std.json.Value.parse(body)? } catch { std.json.Bad { .. } => return .Err("invalid JSON".clone()) }
+    if !v.is_object() {
+        return .Err("report must be an object".clone())
+    }
+    if v.get_view("schema_version") is .Some(sv) {
+        if (sv.as_i64() ?? 0i64) != 1i64 {
+            return .Err("unsupported schema_version".clone())
+        }
+    } else {
+        return .Err("missing schema_version".clone())
+    }
+    let project = if v.get_view("project") is .Some(p) { p.as_str() ?? "" } else { "" }
+    if !valid_id(project, 64) {
+        return .Err("missing or invalid project".clone())
+    }
+    let commit = if v.get_view("commit") is .Some(c) { c.as_str() ?? "" } else { "" }
+    if !valid_id(commit, 64) {
+        return .Err("missing or invalid commit".clone())
+    }
+    let run_id = if v.get_view("run_id") is .Some(r) { r.as_str() ?? "" } else { commit.clone() }
+    if !valid_id(run_id, 80) {
+        return .Err("invalid run_id".clone())
+    }
+    let timestamp = if v.get_view("timestamp") is .Some(t) { t.as_str() ?? "" } else { "" }
+    let results: Vec<(str, str, i64, str, str)> = []
+    let .Some(rs) = v.get_view("results") else {
+        return .Err("missing results".clone())
+    }
+    if !rs.is_array() || rs.len() > 2000 {
+        return .Err("results must be an array of at most 2000 items".clone())
+    }
+    for i in 0..rs.len() {
+        let .Some(r) = rs.at_view(i) else { continue }
+        let file = if r.get_view("file") is .Some(x) { x.as_str() ?? "" } else { "" }
+        let compiler = if r.get_view("compiler") is .Some(x) { x.as_str() ?? "" } else { "" }
+        let status = if r.get_view("status") is .Some(x) { x.as_str() ?? "" } else { "" }
+        let line = if r.get_view("line") is .Some(x) { x.as_i64() ?? 0i64 } else { 0i64 }
+        let diag = if r.get_view("diagnostic") is .Some(x) { x.as_str() ?? "" } else { "" }
+        if !valid_file(file) {
+            return .Err("invalid file path in results".clone())
+        }
+        if !valid_id(compiler, 32) {
+            return .Err("invalid compiler in results".clone())
+        }
+        if status != "pass" && status != "fail" && status != "skip" {
+            return .Err("invalid status in results".clone())
+        }
+        if line < 0i64 {
+            return .Err("invalid line in results".clone())
+        }
+        let d = if diag.len() > 600 { diag[0..600].clone() } else { diag.clone() }
+        results.push((compiler.clone(), file.clone(), line, status.clone(), d))
+    }
+    .Ok(Upload { project: project.clone(), commit: commit.clone(), run_id: run_id.clone(), timestamp: timestamp.clone(), results })
+}
+
+// ---------------------------------------------------------------- rendering
+
+priv fn status_class(s: str) -> str {
+    s.clone()
+}
+
+priv fn gh_link(repo: str, commit: str, file: str, line: i64) -> str {
+    if repo.is_empty() || commit.is_empty() {
+        return html_escape("${file}:${line}")
+    }
+    "<a href=\"https://github.com/${html_escape(repo)}/blob/${html_escape(commit)}/${html_escape(file)}#L${line}\"><code>${html_escape(file)}:${line}</code></a>"
+}
+
+pub fn render_list(rows: Vec<std.json.Value>) -> str {
+    let body = "<h2>Projects</h2>"
+    if rows.is_empty() {
+        body.push("<p>No projects have reported yet.</p>")
+        return page("Projects", body)
+    }
+    body.push("<table><thead><tr><th>Project</th><th>Compiler</th><th>Passed</th><th>Failed</th><th>Skipped</th><th>Commit</th><th>Last report (UTC)</th></tr></thead><tbody>")
+    for row in rows {
+        let id = col_str(row, "id")
+        let name = col_str(row, "name")
+        let compiler = col_str(row, "compiler")
+        body.push("<tr><td><a href=\"/p/${html_escape(id)}\">${html_escape(name)}</a></td><td>${html_escape(compiler)}</td><td class=\"pass\">${col_i64(row, "passed")}</td><td class=\"fail\">${col_i64(row, "failed")}</td><td class=\"skip\">${col_i64(row, "skipped")}</td><td><code>${html_escape(short(col_str(row, "commit_sha")))}</code></td><td>${html_escape(col_str(row, "timestamp"))}</td></tr>")
+    }
+    body.push("</tbody></table>")
+    page("Projects", body)
+}
+
+priv fn short(s: str) -> str {
+    if s.len() > 10 { s[0..10].clone() } else { s.clone() }
+}
+
+pub fn render_detail(project: str, repo: str, runs: Vec<std.json.Value>, results: Vec<std.json.Value>) -> str {
+    let body = "<h2>${html_escape(project)}</h2><p>Repository: <a href=\"https://github.com/${html_escape(repo)}\">${html_escape(repo)}</a> · <img src=\"/badge/${html_escape(project)}.svg\" alt=\"status badge\"></p>"
+    body.push("<h3>Latest failures</h3>")
+    let any = false
+    body.push("<ul>")
+    for r in results {
+        if col_str(r, "status") == "fail" {
+            any = true
+            body.push("<li>${gh_link(repo, col_str(r, "commit_sha"), col_str(r, "file"), col_i64(r, "line"))} (Blood ${html_escape(col_str(r, "compiler"))}): ${html_escape(col_str(r, "diagnostic"))}</li>")
+        }
+    }
+    body.push("</ul>")
+    if !any {
+        body.push("<p>No failures in the latest run.</p>")
+    }
+    body.push("<h3>30-day history</h3><table><thead><tr><th>Reported (UTC)</th><th>Commit</th><th>Compiler</th><th>Passed</th><th>Failed</th><th>Skipped</th></tr></thead><tbody>")
+    for r in runs {
+        body.push("<tr><td>${html_escape(col_str(r, "timestamp"))}</td><td><code>${html_escape(short(col_str(r, "commit_sha")))}</code></td><td>${html_escape(col_str(r, "compiler"))}</td><td class=\"pass\">${col_i64(r, "passed")}</td><td class=\"fail\">${col_i64(r, "failed")}</td><td class=\"skip\">${col_i64(r, "skipped")}</td></tr>")
+    }
+    body.push("</tbody></table>")
+    page(project, body)
+}
+
+pub fn render_badge(passed: i64, failed: i64, known: bool) -> str {
+    let label = "docs examples"
+    let msg = "unknown"
+    let color = "#9f9f9f"
+    if known {
+        if failed > 0 {
+            msg = "${failed} failing"
+            color = "#cf222e"
+        } else {
+            msg = "${passed} passing"
+            color = "#1a7f37"
+        }
+    }
+    let lw = 92
+    let mw = 16 + msg.len().to_i64() * 7
+    let w = lw + mw
+    "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"${w}\" height=\"20\" role=\"img\" aria-label=\"${label}: ${html_escape(msg)}\"><title>${label}: ${html_escape(msg)}</title><rect width=\"${lw}\" height=\"20\" fill=\"#555\"/><rect x=\"${lw}\" width=\"${mw}\" height=\"20\" fill=\"${color}\"/><g fill=\"#fff\" text-anchor=\"middle\" font-family=\"Verdana,Geneva,DejaVu Sans,sans-serif\" font-size=\"11\"><text x=\"${lw / 2}\" y=\"14\">${label}</text><text x=\"${lw + mw / 2}\" y=\"14\">${html_escape(msg)}</text></g></svg>"
+}
+
+pub fn render_feed(rows: Vec<std.json.Value>) -> str {
+    let out = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<feed xmlns=\"http://www.w3.org/2005/Atom\"><title>Proofpage status</title><id>urn:proofpage:status</id><updated>${if rows.is_empty() { "1970-01-01T00:00:00Z".clone() } else { col_str(rows[0], "timestamp") }}</updated>"
+    for r in rows {
+        let p = col_str(r, "project_id")
+        let c = col_str(r, "compiler")
+        out.push("<entry><title>${xml_escape(p)}: Blood ${xml_escape(c)}, ${col_i64(r, "failed")} failed</title><id>urn:proofpage:${xml_escape(p)}:${col_i64(r, "id")}:${xml_escape(c)}</id><updated>${xml_escape(col_str(r, "timestamp"))}</updated><link href=\"/p/${xml_escape(p)}\"/><summary>${col_i64(r, "passed")} passed, ${col_i64(r, "failed")} failed, ${col_i64(r, "skipped")} skipped at ${xml_escape(short(col_str(r, "commit_sha")))}</summary></entry>")
+    }
+    out.push("</feed>\n")
+    out
+}
+
+// ---------------------------------------------------------------- handlers
+
+priv fn route_project(path: str, prefix: str, suffix: str) -> str {
+    if path.starts_with(prefix) && path.ends_with(suffix) && path.len() > prefix.len() + suffix.len() {
+        return path[prefix.len()..path.len() - suffix.len()].clone()
+    }
+    ""
+}
+
+pub fn on_fetch(move ev: web.worker.FetchEvent) -> (State, web.worker.Step) {
+    let path = ev.path.clone()
+    let method = ev.method.clone()
+    if method == "POST" && path == "/api/reports" {
+        if ev.content_length is .Some(n) && n > MAX_BODY.to_u64() {
+            return (new_state(0, path, method, ev.now_ms), json_error(413u16, "report too large"))
+        }
+        let st = new_state(PH_AUTH_ENV, path, method, ev.now_ms)
+        st.auth = ev.header("authorization") ?? ""
+        return (st, web.worker.Step.call(.EnvGet { names: ["REPORT_TOKEN"] }))
+    }
+    if method != "GET" && method != "HEAD" {
+        return (new_state(0, path, method, ev.now_ms), respond(405u16, "text/plain; charset=utf-8", "method not allowed\n"))
+    }
+    if path == "/" {
+        let sql = "SELECT p.id, p.name, r.compiler, r.commit_sha, r.timestamp, SUM(CASE WHEN x.status = 'pass' THEN 1 ELSE 0 END) AS passed, SUM(CASE WHEN x.status = 'fail' THEN 1 ELSE 0 END) AS failed, SUM(CASE WHEN x.status = 'skip' THEN 1 ELSE 0 END) AS skipped FROM projects p LEFT JOIN runs r ON r.id = (SELECT id FROM runs WHERE project_id = p.id ORDER BY created_ms DESC, id DESC LIMIT 1) LEFT JOIN results x ON x.run_pk = r.id AND x.compiler = r.compiler GROUP BY p.id, r.compiler ORDER BY p.name, r.compiler"
+        return (new_state(PH_LIST, path, method, ev.now_ms), d1(stmt(sql, [], .All)))
+    }
+    let pid = route_project(path, "/p/", "")
+    if !pid.is_empty() && valid_id(pid, 64) {
+        let st = new_state(PH_DETAIL_RUNS, path, method, ev.now_ms)
+        st.project = pid.clone()
+        let sql = "SELECT p.repo, r.commit_sha, r.timestamp, x.compiler, SUM(CASE WHEN x.status = 'pass' THEN 1 ELSE 0 END) AS passed, SUM(CASE WHEN x.status = 'fail' THEN 1 ELSE 0 END) AS failed, SUM(CASE WHEN x.status = 'skip' THEN 1 ELSE 0 END) AS skipped FROM projects p JOIN runs r ON r.project_id = p.id LEFT JOIN results x ON x.run_pk = r.id WHERE p.id = ?1 AND r.created_ms >= ?2 GROUP BY r.id, x.compiler ORDER BY r.created_ms DESC, x.compiler"
+        return (st, d1(stmt(sql, [.Text(pid), .Int(ev.now_ms - 30i64 * DAY_MS)], .All)))
+    }
+    let bid = route_project(path, "/badge/", ".svg")
+    if !bid.is_empty() && valid_id(bid, 64) {
+        let st = new_state(PH_BADGE, path, method, ev.now_ms)
+        st.project = bid.clone()
+        let sql = "SELECT SUM(CASE WHEN x.status = 'pass' THEN 1 ELSE 0 END) AS passed, SUM(CASE WHEN x.status = 'fail' THEN 1 ELSE 0 END) AS failed, COUNT(x.run_pk) AS total FROM runs r LEFT JOIN results x ON x.run_pk = r.id WHERE r.id = (SELECT id FROM runs WHERE project_id = ?1 ORDER BY created_ms DESC, id DESC LIMIT 1)"
+        return (st, d1(stmt(sql, [.Text(bid)], .All)))
+    }
+    if path == "/feed.xml" {
+        let sql = "SELECT r.id, r.project_id, r.commit_sha, r.timestamp, x.compiler, SUM(CASE WHEN x.status = 'pass' THEN 1 ELSE 0 END) AS passed, SUM(CASE WHEN x.status = 'fail' THEN 1 ELSE 0 END) AS failed, SUM(CASE WHEN x.status = 'skip' THEN 1 ELSE 0 END) AS skipped FROM runs r LEFT JOIN results x ON x.run_pk = r.id GROUP BY r.id, x.compiler ORDER BY r.created_ms DESC LIMIT 50"
+        return (new_state(PH_FEED, path, method, ev.now_ms), d1(stmt(sql, [], .All)))
+    }
+    // Static assets (robots.txt, ...) get the same security headers.
+    let hs = sec_headers("")
+    let filtered: Vec<web.worker.Header> = []
+    for h in hs {
+        if h.name != "content-type" {
+            filtered.push(h.clone())
+        }
+    }
+    (new_state(0, path, method, ev.now_ms), web.worker.Step.reply(.Asset { path_override: "", headers: filtered, cache_immutable_if_v: false, noindex: true }))
+}
+
+priv fn resume_upload_env(mut st: State, outcome: web.worker.Outcome) -> (State, web.worker.Step) {
+    if outcome is .Env(pairs) {
+        for p in pairs {
+            if p.0 == "REPORT_TOKEN" {
+                if p.1 is .Some(v) {
+                    st.token = v.clone()
+                }
+            }
+        }
+    }
+    if !token_equal(bearer(st.auth), st.token) {
+        return (st, json_error(401u16, "missing or wrong token"))
+    }
+    st.phase = PH_BODY
+    (st, web.worker.Step.call(.ReadBody { max_bytes: MAX_BODY }))
+}
+
+pub fn on_resume(mut st: State, move outcome: web.worker.Outcome) -> web.worker.Step {
+    if st.phase == PH_AUTH_ENV {
+        let (s2, step) = resume_upload_env(mut st, outcome)
+        return step
+    }
+    web.worker.Step.reply(web.worker.Reply.text(500u16, "unhandled"))
+}
+
+pub fn on_scheduled(move ev: web.worker.ScheduledEvent) -> (State, web.worker.Step) {
+    let cutoff = ev.now_ms - 30i64 * DAY_MS
+    let stmts: Vec<web.worker.D1Stmt> = [
+        stmt("DELETE FROM results WHERE run_pk IN (SELECT id FROM runs WHERE created_ms < ?1)", [.Int(cutoff)], .Run),
+        stmt("DELETE FROM runs WHERE created_ms < ?1", [.Int(cutoff)], .Run),
+    ]
+    (new_state(PH_CLEAN, "", "", ev.now_ms), web.worker.Step.call(.D1Batch { binding: "DB", stmts }))
+}
+
+@export("bw_worker_call")
+pub fn worker_call(op: u32, h: u64, arg: u32, input: [u8], mut out: [u8]) -> u64 {
+    let handler = web.worker.Handler.new(on_fetch, on_resume).scheduled(on_scheduled)
+    web.worker.dispatch(handler, op, h, arg, input, mut out)
+}

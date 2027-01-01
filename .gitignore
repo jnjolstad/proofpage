@@ -8,3 +8,4 @@
 .dev.vars
 node_modules/
 *.tmp
+site/node_modules/

@@ -1,0 +1,8 @@
+Package {
+    name: "proofpage_status"
+    src: "."
+    caps: []
+    deps: [
+        Dep { name: "web", caps: [] }
+    ]
+}
