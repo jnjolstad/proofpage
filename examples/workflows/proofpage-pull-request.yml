@@ -1,0 +1,16 @@
+# Example: check documentation examples on pull requests.
+# Pull requests, especially from forks, never receive an upload token, so no report is uploaded.
+# Do not change this to pull_request_target.
+name: Proofpage (pull request)
+on:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  docs:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: jnjolstad/proofpage@main
+        with:
+          compilers: "0.0.28,0.0.29"

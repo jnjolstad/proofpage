@@ -1,0 +1,19 @@
+# Example: weekly check against the compilers you support, including newer releases.
+name: Proofpage (weekly)
+on:
+  schedule:
+    - cron: "17 5 * * 1"
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  docs:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: jnjolstad/proofpage@main
+        with:
+          compilers: "0.0.28,0.0.29"
+          trusted-upload: "true"
+          report-url: ${{ vars.PROOFPAGE_REPORT_URL }}
+          upload-token: ${{ secrets.PROOFPAGE_UPLOAD_TOKEN }}

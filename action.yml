@@ -1,0 +1,139 @@
+name: Proofpage
+description: Check Blood code blocks in Markdown docs against pinned Blood compilers and report failures with file and line.
+author: Njølstad Digital
+
+inputs:
+  compilers:
+    description: Comma-separated explicit Blood versions to check, e.g. "0.0.28,0.0.29". Empty uses proofpage.json or the default (0.0.29).
+    required: false
+    default: ""
+  required:
+    description: Comma-separated versions whose failure fails the job. Empty means every checked version.
+    required: false
+    default: ""
+  paths:
+    description: Directory of the repository to check.
+    required: false
+    default: "."
+  config:
+    description: Path to a proofpage.json config file. Empty uses <paths>/proofpage.json when present.
+    required: false
+    default: ""
+  allow-run:
+    description: Execute "blood run" blocks and tests. Off by default; examples are only compiled.
+    required: false
+    default: "false"
+  allow-empty:
+    description: Succeed when no Blood blocks are found.
+    required: false
+    default: "false"
+  report-url:
+    description: Optional URL of a Proofpage status service that receives the JSON report. Used only together with upload-token.
+    required: false
+    default: ""
+  upload-token:
+    description: Optional project upload token. Pass it only from trusted workflows on the default branch or scheduled runs, never from pull requests.
+    required: false
+    default: ""
+  trusted-upload:
+    description: Set to "true" only in trusted default-branch or scheduled workflows to allow uploading the report.
+    required: false
+    default: "false"
+
+outputs:
+  report:
+    description: Path of the JSON report.
+    value: ${{ steps.check.outputs.report }}
+  exit-code:
+    description: Proofpage exit code (0 pass, 1 failed examples, 2 usage or installation error).
+    value: ${{ steps.check.outputs.exit-code }}
+
+runs:
+  using: composite
+  steps:
+    - name: Install build tools
+      shell: bash
+      run: |
+        set -euo pipefail
+        if [ "$(uname -s)" = "Linux" ] && command -v apt-get >/dev/null 2>&1; then
+          sudo apt-get update
+          sudo apt-get install -y clang lld
+        fi
+
+    - name: Install Blood 0.0.29 (checksum verified)
+      shell: bash
+      run: |
+        set -euo pipefail
+        version=0.0.29
+        case "$(uname -m)" in
+          x86_64|amd64) arch=linux-x86_64 ;;
+          aarch64|arm64) arch=linux-arm64 ;;
+          *) echo "unsupported architecture: $(uname -m)" >&2; exit 2 ;;
+        esac
+        if [ "$(uname -s)" != "Linux" ]; then
+          echo "this action currently supports Linux runners" >&2
+          exit 2
+        fi
+        asset="blood-$version-$arch.tar.gz"
+        base="https://github.com/anomalyco/blood/releases/download/v$version"
+        tmp="$(mktemp -d)"
+        curl -fsSL -o "$tmp/$asset" "$base/$asset"
+        curl -fsSL -o "$tmp/SHA256SUMS.txt" "$base/SHA256SUMS.txt"
+        (cd "$tmp" && grep " $asset\$" SHA256SUMS.txt | sha256sum -c -)
+        dest="$HOME/.blood/toolchains/v$version"
+        mkdir -p "$dest"
+        tar -xzf "$tmp/$asset" -C "$dest"
+        echo "$dest" >> "$GITHUB_PATH"
+        rm -rf "$tmp"
+
+    - name: Build Proofpage from this action's checkout
+      shell: bash
+      run: |
+        set -euo pipefail
+        cd "$GITHUB_ACTION_PATH"
+        blood --version | grep -F "0.0.29"
+        blood build proofpage.main -o proofpage
+
+    - name: Check documentation examples
+      id: check
+      shell: bash
+      env:
+        PP_COMPILERS: ${{ inputs.compilers }}
+        PP_REQUIRED: ${{ inputs.required }}
+        PP_PATHS: ${{ inputs.paths }}
+        PP_CONFIG: ${{ inputs.config }}
+        PP_ALLOW_RUN: ${{ inputs.allow-run }}
+        PP_ALLOW_EMPTY: ${{ inputs.allow-empty }}
+      run: |
+        set -uo pipefail
+        report="$RUNNER_TEMP/proofpage-report.json"
+        args=(check "$PP_PATHS" --format github --json-out "$report")
+        if [ -n "$PP_COMPILERS" ]; then args+=(--compilers "$PP_COMPILERS"); fi
+        if [ -n "$PP_REQUIRED" ]; then args+=(--required "$PP_REQUIRED"); fi
+        if [ -n "$PP_CONFIG" ]; then args+=(--config "$PP_CONFIG"); fi
+        if [ "$PP_ALLOW_RUN" = "true" ]; then args+=(--allow-run); fi
+        if [ "$PP_ALLOW_EMPTY" = "true" ]; then args+=(--allow-empty); fi
+        if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then args+=(--summary "$GITHUB_STEP_SUMMARY"); fi
+        "$GITHUB_ACTION_PATH/proofpage" "${args[@]}"
+        code=$?
+        echo "report=$report" >> "$GITHUB_OUTPUT"
+        echo "exit-code=$code" >> "$GITHUB_OUTPUT"
+        echo "PROOFPAGE_EXIT=$code" >> "$GITHUB_ENV"
+
+    - name: Upload report (trusted default-branch or scheduled runs only)
+      if: inputs.trusted-upload == 'true' && inputs.report-url != '' && inputs.upload-token != '' && github.event_name != 'pull_request' && github.event_name != 'pull_request_target'
+      shell: bash
+      env:
+        PP_REPORT_URL: ${{ inputs.report-url }}
+        PP_UPLOAD_TOKEN: ${{ inputs.upload-token }}
+      run: |
+        set -uo pipefail
+        curl -sS -X POST "$PP_REPORT_URL" \
+          -H "Authorization: Bearer $PP_UPLOAD_TOKEN" \
+          -H "Content-Type: application/json" \
+          --data-binary "@$RUNNER_TEMP/proofpage-report.json" \
+          -o /dev/null -w "proofpage upload: HTTP %{http_code}\n" || echo "proofpage upload failed" >&2
+
+    - name: Apply Proofpage result
+      shell: bash
+      run: exit "${PROOFPAGE_EXIT:-2}"
