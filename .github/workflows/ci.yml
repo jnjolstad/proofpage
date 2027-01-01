@@ -36,6 +36,16 @@ jobs:
           done
           ln -sfn "toolchains/v$BLOOD_VERSION" "$HOME/.blood/default"
           echo "$HOME/.blood/toolchains/v$BLOOD_VERSION" >> "$GITHUB_PATH"
+      - name: Stage Blood 0.0.28 archives for install tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          dest="$(dirname "$GITHUB_WORKSPACE")/proofpage-ref/dl"
+          mkdir -p "$dest"
+          base="https://github.com/anomalyco/blood/releases/download/v0.0.28"
+          curl -fL -o "$dest/blood-0.0.28-linux-x86_64.tar.gz" "$base/blood-0.0.28-linux-x86_64.tar.gz"
+          curl -fL -o "$dest/SHA256SUMS-0.0.28.txt" "$base/SHA256SUMS.txt"
+          grep " blood-0.0.28-linux-x86_64.tar.gz\$" "$dest/SHA256SUMS-0.0.28.txt" | (cd "$dest" && sha256sum -c -)
       - name: Check, test and build
         run: |
           blood --version | grep -F "$BLOOD_VERSION"
