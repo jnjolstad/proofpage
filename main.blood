@@ -1,6 +1,18 @@
 /// Proofpage entry point: discovers Markdown files, runs checks and writes reports.
 namespace proofpage
 
+priv fn user_cache() -> str needs { std.sys.Env } {
+    let xdg = std.sys.Env.var("XDG_CACHE_HOME") ?? ""
+    if !xdg.is_empty() {
+        return xdg
+    }
+    let home = std.sys.Env.var("HOME") ?? ""
+    if home.is_empty() {
+        return ""
+    }
+    path_join(home, ".cache")
+}
+
 priv fn git_info(root: str, args: Vec<str>) -> str needs { std.sys.Process } {
     let r = run_clean("/usr/bin/git", args, root, ["PATH=/usr/bin:/bin", "HOME=/nonexistent", "GIT_CONFIG_NOSYSTEM=1"], 20000)
     if r.code == 0 { r.stdout.trim().clone() } else { "" }
@@ -140,7 +152,7 @@ priv fn do_check(a: Args) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process
     std.sys.Fs.make_dir_all(work) catch {
         std.sys.IoError { .. } => fail fail_usage("cannot create work directory"),
     }
-    let opts = CheckOptions { root: root.clone(), allow_run: a.allow_run, work_dir: work.clone() }
+    let opts = CheckOptions { root: root.clone(), allow_run: a.allow_run, work_dir: work.clone(), user_cache: user_cache() }
     let outcomes: Vec<Outcome> = []
     let seq: u64 = 0
     for d in docs {

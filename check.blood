@@ -45,6 +45,7 @@ pub struct CheckOptions {
     pub root: str
     pub allow_run: bool
     pub work_dir: str
+    pub user_cache: str
 }
 
 priv const DIAG_LIMIT: u64 = 600
@@ -318,6 +319,116 @@ priv fn outcome(file: str, line: u64, c: Compiler, mode: str, status: Status, di
     Outcome { file: file.clone(), line, compiler: c.version.clone(), mode: mode.clone(), status: status.clone(), diagnostic: diag.clone() }
 }
 
+
+priv fn strip_slash(p: str) -> str {
+    if p.starts_with("/") {
+        return p[1..p.len()].clone()
+    }
+    p.clone()
+}
+
+/// Parent directory of a "/"-separated path, or "".
+priv fn parent_of(p: str) -> str {
+    let cut: u64 = 0
+    let found = false
+    for i in 0..p.len() {
+        if p.byte(i) == '/' {
+            cut = i
+            found = true
+        }
+    }
+    if !found {
+        return ""
+    }
+    p[0..cut].clone()
+}
+
+pub struct IncludeContext {
+    pub dir: str
+    pub rel: str
+}
+
+/// Finds the directory whose package.blood or workspace.blood governs the included file.
+/// A workspace above the nearest package wins, because workspace dependencies only resolve there.
+/// Returns .None when the file is not inside any package.
+pub fn include_context(root: str, rel: str) -> Option<IncludeContext> needs { std.sys.Fs } {
+    let root_real = std.sys.Fs.resolve(root) catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    if root_real.len() > 1 && root_real.ends_with("/") {
+        root_real = root_real[0..root_real.len() - 1].clone()
+    }
+    let p = norm_path(rel)
+    let dir = parent_of(p)
+    let package_dir = ""
+    let have_package = false
+    loop {
+        let abs = if dir.is_empty() { root_real.clone() } else { path_join(root_real, dir) }
+        if std.sys.Fs.exists(path_join(abs, "workspace.blood")) ?? false {
+            return .Some(IncludeContext { dir: abs, rel: strip_slash(p[dir.len()..p.len()].clone()) })
+        }
+        if !have_package && (std.sys.Fs.exists(path_join(abs, "package.blood")) ?? false) {
+            package_dir = dir.clone()
+            have_package = true
+        }
+        if dir.is_empty() {
+            break
+        }
+        dir = parent_of(dir)
+    }
+    if have_package {
+        let abs = if package_dir.is_empty() { root_real.clone() } else { path_join(root_real, package_dir) }
+        return .Some(IncludeContext { dir: abs, rel: p[package_dir.len()..p.len()].clone() })
+    }
+    .None
+}
+
+/// Rewrites "PATH:L:C" references to the included file into Markdown line numbers.
+pub fn map_include_lines(diag: str, rel: str, content_line: u64) -> str {
+    let needle = "${rel}:"
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < diag.len() {
+        if i + needle.len() <= diag.len() && diag[i..i + needle.len()] == needle {
+            let j = i + needle.len()
+            let k = j
+            while k < diag.len() && diag.byte(k) >= '0' && diag.byte(k) <= '9' {
+                k += 1
+            }
+            if k > j {
+                let n = parse_u64(diag[j..k])
+                out.push_str("line ${content_line + n - 1}")
+                i = k
+                continue
+            }
+        }
+        out.push_byte(diag.byte(i))
+        i += 1
+    }
+    bytes_text(out)
+}
+
+/// Like run_compiler, but lets the compiler read the caller's Blood package cache (read-only use),
+/// which workspace dependencies such as vendored packages need to resolve.
+pub fn run_compiler_cached(c: Compiler, dir: str, args: Vec<str>, timeout_ms: u64, home: str, user_cache: str) -> RunResult needs { std.sys.Process } {
+    let env = base_env(home)
+    env.push("BLOOD_TOOLCHAIN=${c.version}")
+    env.push("BLOOD_OFFLINE=1")
+    if !user_cache.is_empty() {
+        env.push("XDG_CACHE_HOME=${user_cache}")
+    }
+    let r = run_clean(c.bin, args, dir, env, timeout_ms)
+    let output = r.stdout.clone()
+    output.push(r.stderr)
+    if r.timed_out {
+        return RunResult { ok: false, infra: true, output: "timed out after ${timeout_ms} ms\n${output}", stdout: r.stdout.clone() }
+    }
+    if r.spawn_failed {
+        return RunResult { ok: false, infra: true, output: "cannot start compiler: ${output}", stdout: r.stdout.clone() }
+    }
+    RunResult { ok: r.code == 0, infra: false, output, stdout: r.stdout.clone() }
+}
+
 /// Checks one Blood block with one compiler.
 pub fn check_block(bb: BloodBlock, file: str, c: Compiler, cfg: Config, opts: CheckOptions, seq: u64) -> Outcome needs { std.sys.Fs, std.sys.Process } {
     let line = bb.block.content_line
@@ -337,11 +448,43 @@ pub fn check_block(bb: BloodBlock, file: str, c: Compiler, cfg: Config, opts: Ch
     }
     let dir = path_join(opts.work_dir, "b${seq}-${c.version}")
     let home = path_join(opts.work_dir, "home")
-    if write_package(dir, c.version, prep.source) is .Err(e) {
-        return outcome(file, line, c, mode, .Fail, e)
-    }
     let _ = try std.sys.Fs.make_dir_all(home)
-    let checked = run_compiler(c, dir, ["check", "--no-color"], cfg.timeout_ms, home)
+    // include=PATH: check the repository file inside its own package or workspace.
+    let in_context = false
+    let ctx_rel = ""
+    let checked = RunResult { ok: false, infra: false, output: "", stdout: "" }
+    let gen_name = ""
+    let gen_path = ""
+    if bb.mode is .Fragment { fixture } {
+        if fixture_path(cfg, fixture) is .Some(frel) {
+            if include_context(opts.root, frel) is .Some(ctx) {
+                let fdir = parent_of(ctx.rel)
+                let ctx = IncludeContext { dir: if fdir.is_empty() { ctx.dir.clone() } else { path_join(ctx.dir, fdir) }, rel: ctx.rel.clone() }
+                gen_name = "proofpage_fragment_${std.sys.Process.pid()}_${seq}.blood"
+                gen_path = path_join(ctx.dir, gen_name)
+                if (std.sys.Fs.exists(gen_path) ?? false) || !(try { std.sys.write_text(gen_path, prep.source)?; true } catch { std.sys.IoError { .. } => false }) {
+                    gen_path = ""
+                } else {
+                    in_context = true
+                    ctx_rel = gen_name.clone()
+                    checked = run_compiler_cached(c, ctx.dir, ["check", gen_name, "--no-color"], cfg.timeout_ms, home, opts.user_cache)
+                }
+            }
+        }
+    }
+    if bb.mode is .Include { path: inc } {
+        if include_context(opts.root, inc) is .Some(ctx) {
+            in_context = true
+            ctx_rel = ctx.rel.clone()
+            checked = run_compiler_cached(c, ctx.dir, ["check", ctx.rel, "--no-color"], cfg.timeout_ms, home, opts.user_cache)
+        }
+    }
+    if !in_context {
+        if write_package(dir, c.version, prep.source) is .Err(e) {
+            return outcome(file, line, c, mode, .Fail, e)
+        }
+        checked = run_compiler(c, dir, ["check", "--no-color"], cfg.timeout_ms, home)
+    }
     let result = outcome(file, line, c, mode, .Pass, "")
     if bb.mode is .Fail { text } {
         if checked.infra {
@@ -364,6 +507,9 @@ pub fn check_block(bb: BloodBlock, file: str, c: Compiler, cfg: Config, opts: Ch
         }
     }
     let _ = try std.sys.Fs.remove_tree(dir)
+    if !gen_path.is_empty() {
+        let _ = try std.sys.Fs.remove(gen_path)
+    }
     result
 }
 
