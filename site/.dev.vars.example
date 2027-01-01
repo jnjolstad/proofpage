@@ -1,0 +1,2 @@
+# Copy to .dev.vars for local wrangler dev only. Never commit real tokens.
+REPORT_TOKEN=local-dev-token

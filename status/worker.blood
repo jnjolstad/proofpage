@@ -372,7 +372,7 @@ pub fn on_fetch(move ev: web.worker.FetchEvent) -> (State, web.worker.Step) {
         return (new_state(0, path, method, ev.now_ms), respond(405u16, "text/plain; charset=utf-8", "method not allowed\n"))
     }
     if path == "/" {
-        let sql = "SELECT p.id, p.name, r.compiler, r.commit_sha, r.timestamp, SUM(CASE WHEN x.status = 'pass' THEN 1 ELSE 0 END) AS passed, SUM(CASE WHEN x.status = 'fail' THEN 1 ELSE 0 END) AS failed, SUM(CASE WHEN x.status = 'skip' THEN 1 ELSE 0 END) AS skipped FROM projects p LEFT JOIN runs r ON r.id = (SELECT id FROM runs WHERE project_id = p.id ORDER BY created_ms DESC, id DESC LIMIT 1) LEFT JOIN results x ON x.run_pk = r.id AND x.compiler = r.compiler GROUP BY p.id, r.compiler ORDER BY p.name, r.compiler"
+        let sql = "SELECT p.id, p.name, x.compiler AS compiler, r.commit_sha, r.timestamp, SUM(CASE WHEN x.status = 'pass' THEN 1 ELSE 0 END) AS passed, SUM(CASE WHEN x.status = 'fail' THEN 1 ELSE 0 END) AS failed, SUM(CASE WHEN x.status = 'skip' THEN 1 ELSE 0 END) AS skipped FROM projects p LEFT JOIN runs r ON r.id = (SELECT id FROM runs WHERE project_id = p.id ORDER BY created_ms DESC, id DESC LIMIT 1) LEFT JOIN results x ON x.run_pk = r.id GROUP BY p.id, x.compiler ORDER BY p.name, x.compiler"
         return (new_state(PH_LIST, path, method, ev.now_ms), d1(stmt(sql, [], .All)))
     }
     let pid = route_project(path, "/p/", "")
@@ -401,7 +401,7 @@ pub fn on_fetch(move ev: web.worker.FetchEvent) -> (State, web.worker.Step) {
             filtered.push(h.clone())
         }
     }
-    (new_state(0, path, method, ev.now_ms), web.worker.Step.reply(.Asset { path_override: "", headers: filtered, cache_immutable_if_v: false, noindex: true }))
+    (new_state(0, path, method, ev.now_ms), web.worker.Step.reply(.Asset { path_override: "", headers: filtered, cache_immutable_if_v: false, noindex: false }))
 }
 
 priv fn resume_upload_env(mut st: State, outcome: web.worker.Outcome) -> web.worker.Step {
