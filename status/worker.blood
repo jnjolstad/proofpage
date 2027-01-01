@@ -41,20 +41,20 @@ pub fn html_escape(s: str) -> str {
     for i in 0..s.len() {
         let b = s.byte(i)
         if b == '&' {
-            out.push("&amp;")
+            out.push_str("&amp;")
         } else if b == '<' {
-            out.push("&lt;")
+            out.push_str("&lt;")
         } else if b == '>' {
-            out.push("&gt;")
+            out.push_str("&gt;")
         } else if b == '"' {
-            out.push("&quot;")
+            out.push_str("&quot;")
         } else if b == '\'' {
-            out.push("&#39;")
+            out.push_str("&#39;")
         } else {
-            out.push(b)
+            out.push_byte(b)
         }
     }
-    out
+    out.to_str() ?? ""
 }
 
 pub fn xml_escape(s: str) -> str {
@@ -94,7 +94,7 @@ priv fn sec_headers(content_type: str) -> Vec<web.worker.Header> {
 pub fn respond(status: u16, content_type: str, body: str) -> web.worker.Step {
     let bytes = std.bytes.Bytes.new()
     bytes.push_str(body)
-    web.worker.Step.reply(.Http { status, headers: sec_headers(content_type), body: bytes.to_bytes() })
+    web.worker.Step.reply(.Http { status, headers: sec_headers(content_type), body: bytes.into_vec() })
 }
 
 priv fn page(title: str, body: str) -> str {
@@ -117,10 +117,11 @@ priv fn rows_of(result: web.worker.D1Result) -> Vec<std.json.Value> {
     if result.rows_json.is_empty() {
         return out
     }
-    if (try { std.json.Value.parse(result.rows_json)? } catch { std.json.Bad { .. } => .Null }) is v && v.is_array() {
+    let v = try { std.json.Value.parse(result.rows_json)? } catch { std.json.Bad { .. } => std.json.Value.Null }
+    if v.is_array() {
         for i in 0..v.len() {
             if v.at_view(i) is .Some(row) {
-                out.push(row)
+                out.push(row.to_owned())
             }
         }
     }
@@ -384,7 +385,7 @@ pub fn on_fetch(move ev: web.worker.FetchEvent) -> (State, web.worker.Step) {
     (new_state(0, path, method, ev.now_ms), web.worker.Step.reply(.Asset { path_override: "", headers: filtered, cache_immutable_if_v: false, noindex: true }))
 }
 
-priv fn resume_upload_env(mut st: State, outcome: web.worker.Outcome) -> (State, web.worker.Step) {
+priv fn resume_upload_env(mut st: State, outcome: web.worker.Outcome) -> web.worker.Step {
     if outcome is .Env(pairs) {
         for p in pairs {
             if p.0 == "REPORT_TOKEN" {
@@ -395,15 +396,15 @@ priv fn resume_upload_env(mut st: State, outcome: web.worker.Outcome) -> (State,
         }
     }
     if !token_equal(bearer(st.auth), st.token) {
-        return (st, json_error(401u16, "missing or wrong token"))
+        return json_error(401u16, "missing or wrong token")
     }
     st.phase = PH_BODY
-    (st, web.worker.Step.call(.ReadBody { max_bytes: MAX_BODY }))
+    web.worker.Step.call(.ReadBody { max_bytes: MAX_BODY })
 }
 
 pub fn on_resume(mut st: State, move outcome: web.worker.Outcome) -> web.worker.Step {
     if st.phase == PH_AUTH_ENV {
-        let (s2, step) = resume_upload_env(mut st, outcome)
+        let step = resume_upload_env(mut st, outcome)
         return step
     }
     web.worker.Step.reply(web.worker.Reply.text(500u16, "unhandled"))
