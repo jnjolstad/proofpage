@@ -1,0 +1,108 @@
+namespace proofpage
+
+priv fn bt() -> str {
+    "```"
+}
+
+test "split_lines handles LF, CRLF and no trailing newline" {
+    let a = split_lines("a\r\nb\nc")
+    assert a.len() == 3
+    assert a[0] == "a"
+    assert a[1] == "b"
+    assert a[2] == "c"
+    assert split_lines("x\n").len() == 1
+}
+
+test "backtick and tilde fences with line numbers" {
+    let md = "# Title\n\n${bt()}blood\nnamespace a\n${bt()}\n\n~~~blood\nx\n~~~\n"
+    let s = scan_fences(md)
+    assert s.blocks.len() == 2
+    assert s.blocks[0].fence_line == 3
+    assert s.blocks[0].content_line == 4
+    assert s.blocks[0].content == "namespace a"
+    assert s.blocks[1].fence_line == 7
+    assert s.blocks[1].marker == '~'
+}
+
+test "CRLF document keeps line numbers" {
+    let md = "intro\r\n\r\n${bt()}blood\r\nlet x = 1\r\n${bt()}\r\n"
+    let s = scan_fences(md)
+    assert s.blocks.len() == 1
+    assert s.blocks[0].content_line == 4
+    assert s.blocks[0].content == "let x = 1"
+}
+
+test "longer outer fence hides inner fences" {
+    let md = "````markdown\n${bt()}blood\nnot real\n${bt()}\n````\n${bt()}blood\nreal\n${bt()}\n"
+    let s = scan_fences(md)
+    assert s.blocks.len() == 2
+    assert s.blocks[0].info == "markdown"
+    assert s.blocks[0].content.contains("not real")
+    assert s.blocks[1].content == "real"
+    let bb = blood_blocks(s)
+    assert bb.len() == 1
+    assert bb[0].block.content == "real"
+}
+
+test "tilde fence does not close a backtick fence and shorter fence does not close" {
+    let md = "````blood\n~~~\n```\nstill\n````\n"
+    let s = scan_fences(md)
+    assert s.blocks.len() == 1
+    assert s.blocks[0].content == "~~~\n```\nstill"
+}
+
+test "unclosed fence is reported" {
+    let md = "${bt()}blood\nabc\n"
+    let s = scan_fences(md)
+    assert s.blocks.len() == 1
+    assert s.blocks[0].unclosed
+    assert s.warnings.len() == 1
+    let bb = blood_blocks(s)
+    assert bb[0].mode_error is .Some(_)
+}
+
+test "indented fence strips indentation" {
+    let md = "  ${bt()}blood\n  abc\n  ${bt()}\n"
+    let s = scan_fences(md)
+    assert s.blocks.len() == 1
+    assert s.blocks[0].content == "abc"
+}
+
+test "block modes parse" {
+    assert parse_mode("blood") is .Ok(.Complete)
+    assert parse_mode("blood run") is .Ok(.Run)
+    assert parse_mode("blood skip") is .Ok(.Skip)
+    if parse_mode("blood fragment fixture=main") is .Ok(.Fragment { fixture }) {
+        assert fixture == "main"
+    } else {
+        assert false
+    }
+    if parse_mode("blood fail=\"type_mismatch\"") is .Ok(.Fail { text }) {
+        assert text == "type_mismatch"
+    } else {
+        assert false
+    }
+    if parse_mode("blood include=examples/a.blood") is .Ok(.Include { path }) {
+        assert path == "examples/a.blood"
+    } else {
+        assert false
+    }
+    assert parse_mode("blood fragment") is .Err(_)
+    assert parse_mode("blood bogus") is .Err(_)
+    assert parse_mode("blood run skip") is .Err(_)
+    assert !is_blood_info("bloodhound")
+    assert !is_blood_info("rust")
+}
+
+test "run block takes expected stdout from following text block" {
+    let md = "${bt()}blood run\nmain\n${bt()}\n${bt()}text\nhello\n${bt()}\n\n${bt()}blood run\nx\n${bt()}\n"
+    let bb = blood_blocks(scan_fences(md))
+    assert bb.len() == 2
+    if bb[0].expected_stdout is .Some(e) {
+        assert e == "hello"
+    } else {
+        assert false
+    }
+    assert bb[0].mode_error is .None
+    assert bb[1].mode_error is .Some(_)
+}

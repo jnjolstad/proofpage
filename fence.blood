@@ -1,0 +1,340 @@
+/// CommonMark fenced code block extraction with original line numbers.
+namespace proofpage
+
+/// How a Blood block is checked.
+@derive(Eq, Show)
+pub enum Mode {
+    /// A complete module or declarations (`blood`).
+    Complete
+    /// A fragment wrapped by a named fixture (`blood fragment fixture=NAME`).
+    Fragment { fixture: str }
+    /// Expects a compiler error containing TEXT (`blood fail=TEXT`).
+    Fail { text: str }
+    /// Opt-in execution compared with the following text block (`blood run`).
+    Run
+    /// Reported as skipped, never as passed (`blood skip`).
+    Skip
+    /// Displayed block must match a repository file (`blood include=PATH`).
+    Include { path: str }
+}
+
+/// One fenced block found in a Markdown document.
+@derive(Eq, Show)
+pub struct Block {
+    /// 1-based line of the opening fence.
+    pub fence_line: u64
+    /// 1-based line of the first content line.
+    pub content_line: u64
+    /// Raw info string.
+    pub info: str
+    /// Block content, lines joined with "\n" and no trailing newline.
+    pub content: str
+    /// Fence character: backtick or tilde.
+    pub marker: u8
+    /// True when the closing fence was missing (block runs to end of file).
+    pub unclosed: bool
+    /// Index of this block among all top-level blocks in the document.
+    pub index: u64
+}
+
+/// A Blood block with its parsed mode.
+@derive(Eq, Show)
+pub struct BloodBlock {
+    pub block: Block
+    pub mode: Mode
+    /// For `run` blocks: expected stdout from the following text block.
+    pub expected_stdout: Option<str>
+    /// Problem with the info string or expected output, if any.
+    pub mode_error: Option<str>
+}
+
+pub struct FenceScan {
+    pub blocks: Vec<Block>
+    pub warnings: Vec<str>
+}
+
+priv fn is_space(b: u8) -> bool {
+    b == ' ' || b == '\t'
+}
+
+/// Splits text into lines, accepting LF and CRLF. A trailing newline does not add an empty line.
+pub fn split_lines(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0
+    let i: u64 = 0
+    let n = text.len()
+    while i < n {
+        if text.byte(i) == '\n' {
+            let end = if i > start && text.byte(i - 1) == '\r' { i - 1 } else { i }
+            out.push(text[start..end].clone())
+            start = i + 1
+        }
+        i += 1
+    }
+    if start < n {
+        let end = if n > start && text.byte(n - 1) == '\r' { n - 1 } else { n }
+        out.push(text[start..end].clone())
+    }
+    out
+}
+
+priv fn leading_spaces(line: str) -> u64 {
+    let i: u64 = 0
+    while i < line.len() && line.byte(i) == ' ' {
+        i += 1
+    }
+    i
+}
+
+/// Returns (marker, length, rest) if the line (after up to 3 spaces) starts a fence run of 3+.
+priv fn fence_run(line: str) -> Option<(u8, u64, str)> {
+    let ind = leading_spaces(line)
+    if ind > 3 || ind >= line.len() {
+        return .None
+    }
+    let c = line.byte(ind)
+    if c != '`' && c != '~' {
+        return .None
+    }
+    let j = ind
+    while j < line.len() && line.byte(j) == c {
+        j += 1
+    }
+    let len = j - ind
+    if len < 3 {
+        return .None
+    }
+    .Some((c, len, line[j..line.len()].clone()))
+}
+
+/// Extracts top-level fenced blocks. Fences shown inside a longer outer fence are content.
+pub fn scan_fences(text: str) -> FenceScan {
+    let lines = split_lines(text)
+    let blocks: Vec<Block> = []
+    let warnings: Vec<str> = []
+    let is_open = false
+    let o_marker: u8 = 0
+    let o_len: u64 = 0
+    let o_indent: u64 = 0
+    let o_line: u64 = 0
+    let o_info = ""
+    let o_lines: Vec<str> = []
+    for li in 0..lines.len() {
+        let line = lines[li].clone()
+        let lineno = li + 1
+        if is_open {
+            let closes = false
+            if fence_run(line) is .Some((c, len, rest)) {
+                if c == o_marker && len >= o_len && rest.trim().is_empty() {
+                    closes = true
+                }
+            }
+            if closes {
+                blocks.push(Block {
+                    fence_line: o_line,
+                    content_line: o_line + 1,
+                    info: o_info.clone(),
+                    content: join_lines(o_lines),
+                    marker: o_marker,
+                    unclosed: false,
+                    index: blocks.len(),
+                })
+                is_open = false
+                o_lines = []
+            } else {
+                o_lines.push(strip_indent(line, o_indent))
+            }
+        } else if fence_run(line) is .Some((c, len, rest)) {
+            let info = rest.trim().clone()
+            // CommonMark: a backtick fence's info string may not contain backticks.
+            if c == '`' && info.contains("`") {
+                continue
+            }
+            is_open = true
+            o_marker = c
+            o_len = len
+            o_indent = leading_spaces(line)
+            o_line = lineno
+            o_info = info
+            o_lines = []
+        }
+    }
+    if is_open {
+        warnings.push("line ${o_line}: unclosed fence")
+        blocks.push(Block {
+            fence_line: o_line,
+            content_line: o_line + 1,
+            info: o_info.clone(),
+            content: join_lines(o_lines),
+            marker: o_marker,
+            unclosed: true,
+            index: blocks.len(),
+        })
+    }
+    FenceScan { blocks, warnings }
+}
+
+priv fn join_lines(lines: Vec<str>) -> str {
+    let out = ""
+    for i in 0..lines.len() {
+        if i > 0 {
+            out.push("\n")
+        }
+        out.push(lines[i])
+    }
+    out
+}
+
+/// Removes up to `indent` leading spaces (content of an indented fence).
+priv fn strip_indent(line: str, indent: u64) -> str {
+    let i: u64 = 0
+    while i < indent && i < line.len() && line.byte(i) == ' ' {
+        i += 1
+    }
+    line[i..line.len()].clone()
+}
+
+/// The info string's words, split on spaces and tabs.
+pub fn info_words(info: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur = ""
+    let inq: u8 = 0
+    for i in 0..info.len() {
+        let b = info.byte(i)
+        if inq != 0 {
+            if b == inq {
+                inq = 0
+            } else {
+                cur.push_byte(b)
+            }
+        } else if b == '"' {
+            inq = b
+        } else if is_space(b) {
+            if !cur.is_empty() {
+                out.push(cur.clone())
+                cur = ""
+            }
+        } else {
+            cur.push_byte(b)
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur.clone())
+    }
+    out
+}
+
+/// True when the info string marks a Blood block.
+pub fn is_blood_info(info: str) -> bool {
+    let w = info_words(info)
+    !w.is_empty() && w[0] == "blood"
+}
+
+/// Parses the mode of a Blood info string.
+pub fn parse_mode(info: str) -> Result<Mode, str> {
+    let w = info_words(info)
+    if w.is_empty() || w[0] != "blood" {
+        return .Err("not a blood block".clone())
+    }
+    if w.len() == 1 {
+        return .Ok(.Complete)
+    }
+    let mode: Option<Mode> = .None
+    let fixture: Option<str> = .None
+    let i: u64 = 1
+    while i < w.len() {
+        let word = w[i].clone()
+        if word == "fragment" {
+            if mode is .Some(_) {
+                return .Err("more than one block mode".clone())
+            }
+            mode = .Some(.Fragment { fixture: "" })
+        } else if word == "run" {
+            if mode is .Some(_) {
+                return .Err("more than one block mode".clone())
+            }
+            mode = .Some(.Run)
+        } else if word == "skip" {
+            if mode is .Some(_) {
+                return .Err("more than one block mode".clone())
+            }
+            mode = .Some(.Skip)
+        } else if word.starts_with("fixture=") {
+            fixture = .Some(word[8..word.len()].clone())
+        } else if word.starts_with("fail=") {
+            if mode is .Some(_) {
+                return .Err("more than one block mode".clone())
+            }
+            let t = word[5..word.len()].clone()
+            if t.is_empty() {
+                return .Err("fail= needs text".clone())
+            }
+            mode = .Some(.Fail { text: t })
+        } else if word.starts_with("include=") {
+            if mode is .Some(_) {
+                return .Err("more than one block mode".clone())
+            }
+            let p = word[8..word.len()].clone()
+            if p.is_empty() {
+                return .Err("include= needs a path".clone())
+            }
+            mode = .Some(.Include { path: p })
+        } else {
+            return .Err("unknown block option '${word}'".clone())
+        }
+        i += 1
+    }
+    if fixture is .Some(f) {
+        if mode is .Some(.Fragment { .. }) {
+            if f.is_empty() {
+                return .Err("fixture= needs a name".clone())
+            }
+            return .Ok(.Fragment { fixture: f })
+        }
+        return .Err("fixture= is only valid with fragment".clone())
+    }
+    if mode is .Some(.Fragment { .. }) {
+        return .Err("fragment needs fixture=NAME".clone())
+    }
+    if mode is .Some(m) {
+        return .Ok(m)
+    }
+    .Ok(.Complete)
+}
+
+priv fn is_text_info(info: str) -> bool {
+    let w = info_words(info)
+    !w.is_empty() && (w[0] == "text" || w[0] == "txt" || w[0] == "stdout")
+}
+
+/// Finds Blood blocks and attaches expected output to `run` blocks.
+pub fn blood_blocks(scan: FenceScan) -> Vec<BloodBlock> {
+    let out: Vec<BloodBlock> = []
+    for i in 0..scan.blocks.len() {
+        let b = scan.blocks[i].clone()
+        if !is_blood_info(b.info) {
+            continue
+        }
+        let mode_error: Option<str> = .None
+        let mode = match parse_mode(b.info) {
+            .Ok(m) => m,
+            .Err(e) => {
+                mode_error = .Some(e)
+                Mode.Complete
+            },
+        }
+        let expected: Option<str> = .None
+        if mode is .Run {
+            if i + 1 < scan.blocks.len() && is_text_info(scan.blocks[i + 1].info) {
+                expected = .Some(scan.blocks[i + 1].content.clone())
+            } else if mode_error is .None {
+                mode_error = .Some("run block must be followed by a text block with the expected stdout".clone())
+            }
+        }
+        if b.unclosed && mode_error is .None {
+            mode_error = .Some("unclosed fence".clone())
+        }
+        out.push(BloodBlock { block: b, mode, expected_stdout: expected, mode_error })
+    }
+    out
+}
