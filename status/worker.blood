@@ -29,6 +29,7 @@ pub const PH_DETAIL_RESULTS: u32 = 7u32
 pub const PH_BADGE: u32 = 8u32
 pub const PH_FEED: u32 = 9u32
 pub const PH_CLEAN: u32 = 10u32
+pub const PH_DETAIL_EXISTS: u32 = 11u32
 
 priv fn new_state(phase: u32, path: str, method: str, now: i64) -> State {
     State { phase, path: path.clone(), method: method.clone(), now_ms: now, auth: "", token: "", body: "", project: "", repo: "", commit: "", run_id: "" }
@@ -163,6 +164,19 @@ pub struct Upload {
     pub results: Vec<(str, str, i64, str, str)>
 }
 
+priv fn replace_slash(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '/' {
+            out.push_str("--")
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? ""
+}
+
 priv fn valid_id(s: str, max: u64) -> bool {
     if s.is_empty() || s.len() > max {
         return false
@@ -197,7 +211,12 @@ pub fn parse_upload(body: str) -> Result<Upload, str> {
     } else {
         return .Err("missing schema_version".clone())
     }
-    let project = if v.get_view("project") is .Some(p) { p.as_str() ?? "" } else { "" }
+    let project = if v.get_view("project") is .Some(p) { (p.as_str() ?? "").clone() } else { "" }
+    if project.is_empty() {
+        if v.get_view("repository") is .Some(rp) {
+            project = replace_slash(rp.as_str() ?? "")
+        }
+    }
     if !valid_id(project, 64) {
         return .Err("missing or invalid project".clone())
     }
@@ -402,10 +421,237 @@ priv fn resume_upload_env(mut st: State, outcome: web.worker.Outcome) -> web.wor
     web.worker.Step.call(.ReadBody { max_bytes: MAX_BODY })
 }
 
+priv fn vec_text(move v: Vec<u8>) -> Option<str> {
+    let b = std.bytes.Bytes.from_vec(move v)
+    if b.len() == 0 {
+        return .Some("")
+    }
+    let t = b.to_str() ?? ""
+    if t.is_empty() {
+        return .None
+    }
+    .Some(t)
+}
+
+priv fn resume_body(mut st: State, move outcome: web.worker.Outcome) -> web.worker.Step {
+    if outcome is .Body(res) {
+        if res is .Err(e) {
+            if e is .TooLarge {
+                return json_error(413u16, "report too large")
+            }
+            return json_error(400u16, "could not read body")
+        }
+        if res is .Ok(bytes) {
+            if vec_text(move bytes) is .Some(t) {
+                st.body = t
+            } else {
+                return json_error(400u16, "body is not UTF-8")
+            }
+        }
+    } else {
+        return json_error(500u16, "unexpected host outcome")
+    }
+    let up = match parse_upload(st.body) {
+        .Ok(u) => u,
+        .Err(msg) => return json_error(400u16, msg),
+    }
+    st.project = up.project.clone()
+    st.commit = up.commit.clone()
+    st.run_id = up.run_id.clone()
+    st.phase = PH_PROJECT
+    d1(stmt("SELECT id, repo FROM projects WHERE id = ?1", [.Text(up.project.clone())], .All))
+}
+
+priv fn resume_project(mut st: State, move outcome: web.worker.Outcome) -> web.worker.Step {
+    let found = false
+    if outcome is .D1(res) {
+        if !res.ok {
+            return json_error(500u16, "database error")
+        }
+        for row in rows_of(res) {
+            if col_str(row, "id") == st.project {
+                found = true
+                st.repo = col_str(row, "repo")
+            }
+        }
+    }
+    if !found {
+        return json_error(404u16, "unknown project")
+    }
+    let up = match parse_upload(st.body) {
+        .Ok(u) => u,
+        .Err(msg) => return json_error(400u16, msg),
+    }
+    let cutoff = st.now_ms - 30i64 * DAY_MS
+    let stmts: Vec<web.worker.D1Stmt> = [
+        stmt("DELETE FROM results WHERE run_pk IN (SELECT id FROM runs WHERE created_ms < ?1)", [.Int(cutoff)], .Run),
+        stmt("DELETE FROM runs WHERE created_ms < ?1", [.Int(cutoff)], .Run),
+        stmt("INSERT INTO runs (project_id, commit_sha, run_id, compiler, timestamp, created_ms) VALUES (?1, ?2, ?3, '', ?4, ?5) ON CONFLICT(project_id, commit_sha, run_id) DO UPDATE SET timestamp = excluded.timestamp, created_ms = excluded.created_ms", [.Text(up.project.clone()), .Text(up.commit.clone()), .Text(up.run_id.clone()), .Text(up.timestamp.clone()), .Int(st.now_ms)], .Run),
+        stmt("DELETE FROM results WHERE run_pk = (SELECT id FROM runs WHERE project_id = ?1 AND commit_sha = ?2 AND run_id = ?3)", [.Text(up.project.clone()), .Text(up.commit.clone()), .Text(up.run_id.clone())], .Run),
+    ]
+    for r in up.results {
+        let (compiler, file, line, status, diag) = r.clone()
+        stmts.push(stmt("INSERT INTO results (run_pk, compiler, file, line, status, diagnostic) SELECT id, ?4, ?5, ?6, ?7, ?8 FROM runs WHERE project_id = ?1 AND commit_sha = ?2 AND run_id = ?3", [.Text(up.project.clone()), .Text(up.commit.clone()), .Text(up.run_id.clone()), .Text(compiler), .Text(file), .Int(line), .Text(status), .Text(diag)], .Run))
+    }
+    stmts.push(stmt("UPDATE runs SET compiler = COALESCE((SELECT compiler FROM results WHERE run_pk = runs.id ORDER BY id LIMIT 1), '') WHERE project_id = ?1 AND commit_sha = ?2 AND run_id = ?3", [.Text(up.project.clone()), .Text(up.commit.clone()), .Text(up.run_id.clone())], .Run))
+    st.phase = PH_WRITE
+    web.worker.Step.call(.D1Batch { binding: "DB", stmts })
+}
+
+priv fn resume_write(move outcome: web.worker.Outcome) -> web.worker.Step {
+    if outcome is .D1Batch(rs) {
+        for r in rs {
+            if !r.ok {
+                return json_error(500u16, "database error")
+            }
+        }
+        return respond(200u16, "application/json; charset=utf-8", "{\"ok\":true}")
+    }
+    json_error(500u16, "unexpected host outcome")
+}
+
+priv fn d1_rows(move outcome: web.worker.Outcome) -> Option<Vec<std.json.Value>> {
+    if outcome is .D1(res) {
+        if res.ok {
+            return .Some(rows_of(res))
+        }
+    }
+    .None
+}
+
+priv fn not_found() -> web.worker.Step {
+    respond(404u16, "text/html; charset=utf-8", page("Not found", "<h2>Not found</h2><p>No such page or project.</p>"))
+}
+
+priv fn json_str(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '"' {
+            out.push_str("\\\"")
+        } else if b == '\\' {
+            out.push_str("\\\\")
+        } else if b < 32 {
+            out.push_byte(' ')
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn row_json(row: std.json.Value) -> str {
+    let repo = json_str(col_str(row, "repo"))
+    let commit = json_str(col_str(row, "commit_sha"))
+    let ts = json_str(col_str(row, "timestamp"))
+    let compiler = json_str(col_str(row, "compiler"))
+    let passed = col_i64(row, "passed")
+    let failed = col_i64(row, "failed")
+    let skipped = col_i64(row, "skipped")
+    "{\"repo\":\"${repo}\",\"commit_sha\":\"${commit}\",\"timestamp\":\"${ts}\",\"compiler\":\"${compiler}\",\"passed\":${passed},\"failed\":${failed},\"skipped\":${skipped}}"
+}
+
+priv fn rows_of_text(text: str) -> Vec<std.json.Value> {
+    rows_of(web.worker.D1Result { ok: true, changes: 0, last_row_id: 0i64, rows_json: text.clone(), error: "" })
+}
+
+priv fn resume_detail_runs(mut st: State, move outcome: web.worker.Outcome) -> web.worker.Step {
+    if d1_rows(outcome) is .Some(rows) {
+        if rows.is_empty() {
+            st.phase = PH_DETAIL_EXISTS
+            return d1(stmt("SELECT id, repo FROM projects WHERE id = ?1", [.Text(st.project.clone())], .All))
+        }
+        let buf = std.bytes.Bytes.new()
+        buf.push_byte('[')
+        let first = true
+        for row in rows {
+            if !first {
+                buf.push_byte(',')
+            }
+            first = false
+            buf.push_str(row_json(row))
+        }
+        buf.push_byte(']')
+        st.body = buf.to_str() ?? "[]"
+        st.phase = PH_DETAIL_RESULTS
+        return d1(stmt("SELECT x.file, x.line, x.compiler, x.status, x.diagnostic, r.commit_sha FROM results x JOIN runs r ON r.id = x.run_pk WHERE r.id = (SELECT id FROM runs WHERE project_id = ?1 ORDER BY created_ms DESC, id DESC LIMIT 1) ORDER BY x.id", [.Text(st.project.clone())], .All))
+    }
+    respond(500u16, "text/plain; charset=utf-8", "database error\n")
+}
+
+priv fn resume_detail_results(mut st: State, move outcome: web.worker.Outcome) -> web.worker.Step {
+    if d1_rows(outcome) is .Some(results) {
+        let runs = rows_of_text(st.body)
+        let repo = ""
+        if !runs.is_empty() {
+            repo = col_str(runs[0], "repo")
+        }
+        return respond(200u16, "text/html; charset=utf-8", render_detail(st.project, repo, runs, results))
+    }
+    respond(500u16, "text/plain; charset=utf-8", "database error\n")
+}
+
+priv fn resume_detail_exists(mut st: State, move outcome: web.worker.Outcome) -> web.worker.Step {
+    if d1_rows(outcome) is .Some(rows) {
+        if rows.is_empty() {
+            return not_found()
+        }
+        let repo = col_str(rows[0], "repo")
+        return respond(200u16, "text/html; charset=utf-8", render_detail(st.project, repo, [], []))
+    }
+    respond(500u16, "text/plain; charset=utf-8", "database error\n")
+}
+
 pub fn on_resume(mut st: State, move outcome: web.worker.Outcome) -> web.worker.Step {
     if st.phase == PH_AUTH_ENV {
-        let step = resume_upload_env(mut st, outcome)
-        return step
+        return resume_upload_env(mut st, outcome)
+    }
+    if st.phase == PH_BODY {
+        return resume_body(mut st, outcome)
+    }
+    if st.phase == PH_PROJECT {
+        return resume_project(mut st, outcome)
+    }
+    if st.phase == PH_WRITE {
+        return resume_write(outcome)
+    }
+    if st.phase == PH_LIST {
+        if d1_rows(outcome) is .Some(rows) {
+            return respond(200u16, "text/html; charset=utf-8", render_list(rows))
+        }
+        return respond(500u16, "text/plain; charset=utf-8", "database error\n")
+    }
+    if st.phase == PH_DETAIL_RUNS {
+        return resume_detail_runs(mut st, outcome)
+    }
+    if st.phase == PH_DETAIL_RESULTS {
+        return resume_detail_results(mut st, outcome)
+    }
+    if st.phase == PH_DETAIL_EXISTS {
+        return resume_detail_exists(mut st, outcome)
+    }
+    if st.phase == PH_BADGE {
+        if d1_rows(outcome) is .Some(rows) {
+            let passed = 0i64
+            let failed = 0i64
+            let known = false
+            if !rows.is_empty() {
+                passed = col_i64(rows[0], "passed")
+                failed = col_i64(rows[0], "failed")
+                known = col_i64(rows[0], "total") > 0i64
+            }
+            return respond(200u16, "image/svg+xml; charset=utf-8", render_badge(passed, failed, known))
+        }
+        return respond(500u16, "text/plain; charset=utf-8", "database error\n")
+    }
+    if st.phase == PH_FEED {
+        if d1_rows(outcome) is .Some(rows) {
+            return respond(200u16, "application/atom+xml; charset=utf-8", render_feed(rows))
+        }
+        return respond(500u16, "text/plain; charset=utf-8", "database error\n")
+    }
+    if st.phase == PH_CLEAN {
+        return web.worker.Step.reply(web.worker.Reply.done())
     }
     web.worker.Step.reply(web.worker.Reply.text(500u16, "unhandled"))
 }
