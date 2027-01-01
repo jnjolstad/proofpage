@@ -429,6 +429,28 @@ pub fn run_compiler_cached(c: Compiler, dir: str, args: Vec<str>, timeout_ms: u6
     RunResult { ok: r.code == 0, infra: false, output, stdout: r.stdout.clone() }
 }
 
+/// Copies a package or workspace tree into dst, skipping symlinks and build/cache directories.
+priv fn copy_tree(src: str, dst: str) -> bool needs { std.sys.Fs } {
+    if !(try { std.sys.Fs.make_dir_all(dst)?; true } catch { std.sys.IoError { .. } => false }) {
+        return false
+    }
+    for rel in list_files(src) {
+        let from = path_join(src, rel)
+        let to = path_join(dst, rel)
+        let parent = parent_of(to)
+        if !(try { std.sys.Fs.make_dir_all(parent)?; true } catch { std.sys.IoError { .. } => false }) {
+            return false
+        }
+        let data = std.sys.Fs.read(from) catch {
+            std.sys.IoError { .. } => return false,
+        }
+        if !(try { std.sys.Fs.write(to, data)?; true } catch { std.sys.IoError { .. } => false }) {
+            return false
+        }
+    }
+    true
+}
+
 /// Checks one Blood block with one compiler.
 pub fn check_block(bb: BloodBlock, file: str, c: Compiler, cfg: Config, opts: CheckOptions, seq: u64) -> Outcome needs { std.sys.Fs, std.sys.Process } {
     let line = bb.block.content_line
@@ -460,10 +482,13 @@ pub fn check_block(bb: BloodBlock, file: str, c: Compiler, cfg: Config, opts: Ch
         if fixture_path(cfg, fixture) is .Some(frel) {
             if include_context(opts.root, frel) is .Some(ctx) {
                 let fdir = parent_of(ctx.rel)
-                let ctx = IncludeContext { dir: if fdir.is_empty() { ctx.dir.clone() } else { path_join(ctx.dir, fdir) }, rel: ctx.rel.clone() }
+                // Work on a copy in the work directory so the checked repository is never written to.
+                let overlay = path_join(opts.work_dir, "ctx${seq}-${c.version}")
+                let copied = copy_tree(ctx.dir, overlay)
+                let ctx = IncludeContext { dir: if fdir.is_empty() { overlay.clone() } else { path_join(overlay, fdir) }, rel: ctx.rel.clone() }
                 gen_name = "proofpage_fragment_${std.sys.Process.pid()}_${seq}.blood"
-                gen_path = path_join(ctx.dir, gen_name)
-                if (std.sys.Fs.exists(gen_path) ?? false) || !(try { std.sys.write_text(gen_path, prep.source)?; true } catch { std.sys.IoError { .. } => false }) {
+                gen_path = if copied { path_join(ctx.dir, gen_name) } else { "" }
+                if gen_path.is_empty() || (std.sys.Fs.exists(gen_path) ?? false) || !(try { std.sys.write_text(gen_path, prep.source)?; true } catch { std.sys.IoError { .. } => false }) {
                     gen_path = ""
                 } else {
                     in_context = true
