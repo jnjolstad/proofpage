@@ -1,12 +1,12 @@
 {
-  // Local preview only. No routes and no custom domain.
+  // workers.dev preview only. No routes and no custom domain.
   "$schema": "node_modules/wrangler/config-schema.json",
   "name": "proofpage-preview",
   "account_id": "8d760d421c221fce77013648aeead2a9",
   "main": "dist/worker/index.js",
   "compatibility_date": "2026-12-01",
-  "workers_dev": false,
-  "preview_urls": false,
+  "workers_dev": true,
+  "preview_urls": true,
   "assets": {
     "directory": "dist/assets",
     "binding": "ASSETS",
@@ -17,7 +17,7 @@
     {
       "binding": "DB",
       "database_name": "proofpage-preview",
-      "database_id": "00000000-0000-0000-0000-000000000000",
+      "database_id": "3814754d-48b5-4d19-8272-8b81923a6231",
       "migrations_dir": "migrations"
     }
   ],
