@@ -200,16 +200,16 @@ priv fn valid_file(s: str) -> bool {
 
 /// Validates a schema version 1 report. Returns an error message on failure.
 pub fn parse_upload(body: str) -> Result<Upload, str> {
-    let v = try { std.json.Value.parse(body)? } catch { std.json.Bad { .. } => return .Err("invalid JSON".clone()) }
+    let v = try { std.json.Value.parse(body)? } catch { std.json.Bad { .. } => return .Err("invalid JSON") }
     if !v.is_object() {
-        return .Err("report must be an object".clone())
+        return .Err("report must be an object")
     }
     if v.get_view("schema_version") is .Some(sv) {
         if (sv.as_i64() ?? 0i64) != 1i64 {
-            return .Err("unsupported schema_version".clone())
+            return .Err("unsupported schema_version")
         }
     } else {
-        return .Err("missing schema_version".clone())
+        return .Err("missing schema_version")
     }
     let project = if v.get_view("project") is .Some(p) { (p.as_str() ?? "").clone() } else { "" }
     if project.is_empty() {
@@ -218,23 +218,23 @@ pub fn parse_upload(body: str) -> Result<Upload, str> {
         }
     }
     if !valid_id(project, 64) {
-        return .Err("missing or invalid project".clone())
+        return .Err("missing or invalid project")
     }
     let commit = if v.get_view("commit") is .Some(c) { c.as_str() ?? "" } else { "" }
     if !valid_id(commit, 64) {
-        return .Err("missing or invalid commit".clone())
+        return .Err("missing or invalid commit")
     }
     let run_id = if v.get_view("run_id") is .Some(r) { r.as_str() ?? "" } else { commit.clone() }
     if !valid_id(run_id, 80) {
-        return .Err("invalid run_id".clone())
+        return .Err("invalid run_id")
     }
     let timestamp = if v.get_view("timestamp") is .Some(t) { t.as_str() ?? "" } else { "" }
     let results: Vec<(str, str, i64, str, str)> = []
     let .Some(rs) = v.get_view("results") else {
-        return .Err("missing results".clone())
+        return .Err("missing results")
     }
     if !rs.is_array() || rs.len() > 2000 {
-        return .Err("results must be an array of at most 2000 items".clone())
+        return .Err("results must be an array of at most 2000 items")
     }
     for i in 0..rs.len() {
         let .Some(r) = rs.at_view(i) else { continue }
@@ -244,16 +244,16 @@ pub fn parse_upload(body: str) -> Result<Upload, str> {
         let line = if r.get_view("line") is .Some(x) { x.as_i64() ?? 0i64 } else { 0i64 }
         let diag = if r.get_view("diagnostic") is .Some(x) { x.as_str() ?? "" } else { "" }
         if !valid_file(file) {
-            return .Err("invalid file path in results".clone())
+            return .Err("invalid file path in results")
         }
         if !valid_id(compiler, 32) {
-            return .Err("invalid compiler in results".clone())
+            return .Err("invalid compiler in results")
         }
         if status != "pass" && status != "fail" && status != "skip" {
-            return .Err("invalid status in results".clone())
+            return .Err("invalid status in results")
         }
         if line < 0i64 {
-            return .Err("invalid line in results".clone())
+            return .Err("invalid line in results")
         }
         let d = if diag.len() > 600 { diag[0..600].clone() } else { diag.clone() }
         results.push((compiler.clone(), file.clone(), line, status.clone(), d))
@@ -338,7 +338,7 @@ pub fn render_badge(passed: i64, failed: i64, known: bool) -> str {
 }
 
 pub fn render_feed(rows: Vec<std.json.Value>) -> str {
-    let out = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<feed xmlns=\"http://www.w3.org/2005/Atom\"><title>Proofpage status</title><id>urn:proofpage:status</id><updated>${if rows.is_empty() { "1970-01-01T00:00:00Z".clone() } else { col_str(rows[0], "timestamp") }}</updated>"
+    let out = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<feed xmlns=\"http://www.w3.org/2005/Atom\"><title>Proofpage status</title><id>urn:proofpage:status</id><updated>${if rows.is_empty() { "1970-01-01T00:00:00Z" } else { col_str(rows[0], "timestamp") }}</updated>"
     for r in rows {
         let p = col_str(r, "project_id")
         let c = col_str(r, "compiler")
